@@ -1,5 +1,7 @@
 // Local visual switching on the existing player. Never recreate or transfer control of a ped.
 use super::*;
+#[path="closet.rs"]
+pub(crate) mod closet;
 use std::time::{Duration, Instant};
 type Part = (u32, u32);
 type Face = [Part; 2];
@@ -14,6 +16,7 @@ static SCRATCH: Lead = Lead::new(0, "Preview", 0);
 static PLAYER: Mutex<Option<(u64, usize, u32)>> = Mutex::new(None);
 static SLOT: Mutex<Option<Pending>> = Mutex::new(None);
 pub(super) fn reset() {
+    closet::reset();
     SESSION.fetch_add(1, Relaxed);
     SCRATCH.skin_stale.store(true, Relaxed);
     if let Ok(mut p) = PLAYER.lock() {
@@ -44,7 +47,7 @@ pub(crate) fn hint() -> &'static str {
         1 => "Preparing look. Keep selection for a few seconds.",
         2 => "Look requested. Checking worn items.",
         3 => "Mix unavailable. Requested original look.",
-        4 => "Look not confirmed. See BodyMix2.4 log.",
+        4 => "Look not confirmed. See BodyMix2.5 log.",
         5 => "Model active. Theirs follows the selected character.",
         6 => "Head and donor items confirmed. Skeleton on load.",
         7 => "Full look confirmed. Skeleton changes on load.",
@@ -201,14 +204,14 @@ impl Pending {
                 self.face = actual.or_else(|| known(&parts));
                 if full || self.face.is_none() {
                     if self.attempt == 0 || self.attempt == 5 {
-                        self.dress(lead, original, "BodyMix2.4 full look");
+                        self.dress(lead, original, "BodyMix2.5 full look");
                     }
                     if self.attempt > 0
                         && actual.is_some()
                         && (!full || verify(&parts, actual.unwrap(), &worn))
                     {
                         say(format_args!(
-                            "BodyMix2.4: source confirmed head={:08x} eyes={:08x}",
+                            "BodyMix2.5: source confirmed head={:08x} eyes={:08x}",
                             actual.unwrap()[0].0,
                             actual.unwrap()[1].0
                         ));
@@ -244,13 +247,13 @@ impl Pending {
                     return Err("incomplete donor");
                 }
                 let worn = equipped(ch.ped).unwrap_or_default();
-                let old = known(&body).or_else(|| face_of(&body, &worn));
+                let old = face_of(&body, &worn).or_else(|| if !closet::keep(){known(&body)}else{None});
                 if old.is_none() {
                     if self.attempt >= 10 {
                         return Err("donor head or eyes");
                     }
                     if self.attempt == 0 || self.attempt == 5 {
-                        self.dress(lead, ptr, "BodyMix2.4 donor fitting");
+                        self.dress(lead, ptr, "BodyMix2.5 donor fitting");
                     }
                     self.attempt += 1;
                     self.later(Stage::Donor, 175);
@@ -258,7 +261,8 @@ impl Pending {
                 }
                 let old = old.unwrap();
                 let face = self.face.ok_or("face")?;
-                let parts = swap_parts(&body, old, face).ok_or("duplicate slots")?;
+                let mut parts = swap_parts(&body, old, face).ok_or("duplicate slots")?;
+                closet::mix(&mut parts,&worn);
                 let filed = u32::from_le_bytes(self.donor.0[4..8].try_into().unwrap());
                 self.result.0 = SCRATCH
                     .compose_custom(&parts, filed ^ 0x00240000)
@@ -268,7 +272,7 @@ impl Pending {
                 if parts.len() != check.len() || !parts.iter().all(|p| check.contains(p)) {
                     return Err("composition mismatch");
                 }
-                say(format_args!("BodyMix2.4: mixed donor head={:08x} eyes={:08x} -> head={:08x} eyes={:08x}, {} other parts",old[0].0,old[1].0,face[0].0,face[1].0,parts.len()-2));
+                say(format_args!("BodyMix2.5: mixed donor head={:08x} eyes={:08x} -> head={:08x} eyes={:08x}, {} other parts",old[0].0,old[1].0,face[0].0,face[1].0,parts.len()-2));
                 self.expected = parts;
                 ask_files(self.number, result);
                 self.later(Stage::Apply, 200)
@@ -277,7 +281,7 @@ impl Pending {
                 if self.dress(
                     lead,
                     self.result.0.as_ptr() as usize,
-                    "BodyMix2.4 mixed look",
+                    "BodyMix2.5 mixed look",
                 ) {
                     STATUS.store(2, Relaxed);
                     self.later(Stage::Confirm, 350)
@@ -295,7 +299,7 @@ impl Pending {
                     STATUS.store(6, Relaxed);
                     self.stage = Stage::Done;
                     say(format_args!(
-                        "BodyMix2.4: worn head, eyes and all {} donor items confirmed",
+                        "BodyMix2.5: worn head, eyes and all {} donor items confirmed",
                         self.expected.len() - 2
                     ));
                 } else if self.attempt < 5 {
@@ -303,7 +307,7 @@ impl Pending {
                     self.later(Stage::Confirm, 200)
                 } else {
                     say(format_args!(
-                        "BodyMix2.4: unconfirmed, {} of {} items match",
+                        "BodyMix2.5: unconfirmed, {} of {} items match",
                         self.expected
                             .iter()
                             .filter(|p| worn.iter().any(|q| q.0 == p.0))
@@ -401,7 +405,7 @@ pub(super) fn tick(lead: &Lead) {
             expected: vec![],
         });
         STATUS.store(if run { 1 } else { 5 }, Relaxed);
-        say(format_args!("BodyMix2.4: face={} body={} active_model={} face_model_active={active} live_change={run}",
+        say(format_args!("BodyMix2.5: face={} body={} active_model={} face_model_active={active} live_change={run}",
             face.id,donor.map_or(if key==LUCIA_KEY{"lucia"}else{face.id},|c|c.id),number));
         return;
     }
@@ -412,15 +416,15 @@ pub(super) fn tick(lead: &Lead) {
     if let Err(reason) = p.step(lead) {
         p.stage = Stage::Done;
         if choice.body != choice.face {
-            let ok = p.dress(lead, lead.look.load(Relaxed), "BodyMix2.4 restore source");
+            let ok = p.dress(lead, lead.look.load(Relaxed), "BodyMix2.5 restore source");
             STATUS.store(if ok { 3 } else { 4 }, Relaxed);
             say(format_args!(
-                "BodyMix2.4: mix skipped: {reason}, restore requested={ok}"
+                "BodyMix2.5: mix skipped: {reason}, restore requested={ok}"
             ));
         } else {
             STATUS.store(4, Relaxed);
             say(format_args!(
-                "BodyMix2.4: full look not confirmed: {reason}"
+                "BodyMix2.5: full look not confirmed: {reason}"
             ));
         }
     }

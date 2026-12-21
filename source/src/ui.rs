@@ -105,7 +105,7 @@ const PICK_ROWS: usize = 10;
 const PICK_TOP: i32 = HEAD_H + 12 + 36 + 4;
 const PICK_HEIGHT: i32 = PICK_TOP + PICK_ROWS as i32 * ROW_H + 4 + 44;
 /// The tallest the window gets (both cards open).
-const MOST_HEIGHT: i32 = 720;
+const MOST_HEIGHT: i32 = 800;
 
 const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     r as u32 | (g as u32) << 8 | (b as u32) << 16
@@ -121,6 +121,8 @@ enum Item {
     Plays(usize),
     Outfit(usize),
     Wardrobe(usize),
+    KeepOutfit,
+    Hair,
     Body(usize),
     Moves(usize),
     Places,
@@ -140,6 +142,7 @@ fn under(lead: usize) -> Vec<Item> {
     if settings::BODY_SWITCH && !settings::LEAD_KEYS.contains(&key) {
         list.push(Item::Body(lead));
     }
+    if settings::supports_mix(lead) { list.extend([Item::KeepOutfit, Item::Hair]); }
     list.push(Item::Moves(lead));
     list
 }
@@ -233,7 +236,9 @@ fn item_text(item: Item) -> (&'static str, String) {
             let look = if n == 0 { settings::look(lead) } else { settings::look(lead).min(n - 1) };
             ("Outfit", if n == 0 { look.to_string() } else if look >= own { "Base skin".into() } else { format!("{look} of {}", n - 1) })
         }
-        Item::Wardrobe(lead) => (if crate::wears::mandy_selected(lead) { "Live Wardrobe" } else { "Wardrobe" }, on_off(settings::wardrobe(lead) != Wardrobe::Off)),
+        Item::KeepOutfit => ("Keep Outfit", on_off(crate::wears::preview::closet::keep())),
+        Item::Hair => ("Hair", crate::wears::preview::closet::hair_label().into()),
+        Item::Wardrobe(lead) => (if crate::wears::native_selected(lead) { "Live Wardrobe" } else { "Wardrobe" }, on_off(settings::wardrobe(lead) != Wardrobe::Off)),
         Item::Body(lead) => ("Body", if let Some(c) = settings::donor(lead) {
             c.name.into()
         } else if settings::body_theirs(lead) { "Theirs".into() } else { format!("{}'s own", lead_name(lead)) }),
@@ -259,10 +264,12 @@ fn item_help(item: Item) -> String {
             0 => format!("One of {}'s own outfits", short_name(lead)),
             n => format!("One of {}'s own {n} outfits", short_name(lead)),
         },
+        Item::KeepOutfit => "Carry verified clothes and accessories across looks.".into(),
+        Item::Hair => "Barber follows game. Named hair must be learned first.".into(),
         Item::Wardrobe(lead) => {
             if settings::wardrobe(lead) == Wardrobe::Off {
                 format!("{} stays in the outfit above", short_name(lead))
-            } else if crate::wears::mandy_selected(lead) {
+            } else if crate::wears::native_selected(lead) {
                 "Try clothes in shops or the wardrobe. Off restores preset.".into()
             } else {
                 format!("Clothes from the game's wardrobe and shops go on {}", short_name(lead))
@@ -333,6 +340,8 @@ fn change(item: Item, step: i32) {
             settings::set_wardrobe(lead, w);
             crate::log(&format!("menu: {}'s wardrobe {}", lead_name(lead), if w == Wardrobe::Off { "OFF" } else { "ON" }));
         }
+        Item::KeepOutfit => crate::wears::preview::closet::toggle(),
+        Item::Hair => crate::wears::preview::closet::cycle(step),
         Item::Body(lead) => {
             settings::cycle_body(lead, step);
             crate::log(&format!("menu: {} body: {}", lead_name(lead), settings::donor(lead).map(|c| c.id).unwrap_or(if settings::body_theirs(lead) { "theirs" } else { "own" })));

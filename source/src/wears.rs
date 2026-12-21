@@ -875,18 +875,18 @@ impl Lead {
         if kind == 1 || (kind == 4 && filed as usize == self.filed.load(Relaxed)) {
             return None;
         }
-        // The caller has already matched Mandy's actual model. Fitting rooms can
+        // The caller has already matched the selected character model. Fitting rooms can
         // dress a different ped via the normal wardrobe wrapper. Never persist its
         // address or copy the preview onto the player (cancel must still work).
-        if kind == 3 && self.live_mandy() {
+        if kind == 3 && self.live_wardrobe() {
             let player = local_player();
             let route = wardrobe_target(ped, player, from_wrapper);
             let pieces = look_pieces(appearance);
             let items = pieces.as_deref().unwrap_or_default();
-            let pass = route.is_some() && mandy_complete(items);
-            if LIVE_REPORTS.fetch_add(1, Relaxed) < 120 {
-                let matches = MANDY_COMMON.iter().filter(|id| items.contains(&(**id, 0x44e21c90))).count();
-                say(format_args!("BodyMix2.4: {} target={} common={matches}/26 total={} lucia={} ped={ped:#x} player={player:#x}",
+            let who = settings::character(0).id;
+            let pass = route.is_some() && preview::closet::allow(who, items, route == Some("player"));
+            if LIVE_REPORTS.fetch_add(1, Relaxed) < 180 {
+                say(format_args!("BodyMix2.5: {} character={who} target={} total={} lucia={} ped={ped:#x} player={player:#x}",
                     if pass { "pass" } else { "preset" }, route.unwrap_or("other"), items.len(), lucias_body(items)));
             }
             if route.is_some() {
@@ -1086,14 +1086,14 @@ fn mandy_complete(pieces: &[(u32,u32)]) -> bool {
     !lucias_body(pieces) && MANDY_COMMON.iter().all(|id| pieces.contains(&(*id, 0x44e21c90)))
 }
 
-pub fn mandy_selected(index: usize) -> bool {
-    index == 0 && settings::character(0).id == "mandy" && settings::body_theirs(0)
-        && settings::donor(0).map_or(true, |model| model.id == "mandy")
+pub fn native_selected(index: usize) -> bool {
+    settings::supports_mix(index) && settings::body_theirs(0)
+        && settings::donor(0).map_or(true, |model| model.key == settings::character(0).key)
 }
 
 impl Lead {
-    fn live_mandy(&self) -> bool {
-        mandy_selected(self.index) && settings::wardrobe(0) != Wardrobe::Off
+    fn live_wardrobe(&self) -> bool {
+        native_selected(self.index) && settings::wardrobe(0) != Wardrobe::Off
             && self.mixed_record.load(Relaxed) == 0 && self.body_theirs()
     }
 }
@@ -1305,6 +1305,14 @@ unsafe extern "C" fn outfit_entered(regs: *mut Regs) {
         return;
     }
     let record = mem::u64(regs.rcx as usize + 0x20);
+    // After a full look switch the existing local ped can still use the previous skeleton.
+    let lead = &LEADS[0];
+    if lead.live_wardrobe() && regs.rcx == local_player()
+        && record.is_some_and(|r| r as usize != lead.body_record() && preview::retained(regs.rcx,r as usize).is_some())
+        && mem::u8(regs.rdx as usize + 8).is_some_and(|k| k & 15 == 3) {
+        if let Some(look) = lead.body_worn(regs.rdx, regs.rcx, false) { regs.rdx = look; }
+        return;
+    }
     let Some(lead) = record.and_then(lead_of_record) else {
         // "Body: theirs": a ped of the character's own model, which the lead is built from.
         if let Some(lead) = record.and_then(|r| LEADS.iter().find(|l| l.body_theirs() && r != 0 && l.body_record() as u64 == r
@@ -1449,7 +1457,7 @@ unsafe extern "C" fn piece_added(regs: *mut Regs) {
     if guarded != 0 && regs.rdx as u32 == guarded as u32 && NEUTRAL[0].load(Relaxed) != 0 {
         let lead = &LEADS[((guarded >> 32) as usize).saturating_sub(1).min(LEADS.len() - 1)];
         let held = lead.wearing_pieces.lock().map(|worn| worn.contains(&piece)).unwrap_or(true);
-        if !held && !lead.live_mandy() {
+        if !held && !lead.live_wardrobe() {
             if KEPT_OUT_SAID.fetch_add(1, Relaxed) < 60 {
                 say(format_args!(
                     "{} wears: the game adds {:08x}:{:08x} by itself to the outfit it is putting together (state {:#x}, from game+{from:#x}); the look picked in F5 does not hold it and the wardrobe is OFF: kept out",
@@ -1809,7 +1817,7 @@ fn fit_states(new: u32, ret: u64, ids: &[u32], what: &str) {
     // the other states are emptied and the first of them is given the worn look's remaining
     // pieces. Base and items together are then the look picked in F5, piece for piece.
     for lead in &LEADS {
-        if !lead.known() || !lead.wearing() || lead.live_mandy() || (settings::wardrobe(lead.index) != Wardrobe::Off && !lead.body_theirs()) {
+        if !lead.known() || !lead.wearing() || lead.live_wardrobe() || (settings::wardrobe(lead.index) != Wardrobe::Off && !lead.body_theirs()) {
             continue;
         }
         let worn: Pieces = lead.wearing_pieces.lock().map(|p| p.clone()).unwrap_or_default();
@@ -2177,7 +2185,7 @@ unsafe extern "C" fn build_entered(regs: *mut Regs) {
         // "Body: theirs": the model's number is the character's, the look the one picked.
         lead.resolve_body();
         if lead.index == 0 {
-            say(format_args!("BodyMix2.4: build requested model={} appearance={}",lead.body_number(),settings::character(0).id));
+            say(format_args!("BodyMix2.5: build requested model={} appearance={}",lead.body_number(),settings::character(0).id));
         }
         let (other, look) = (lead.body_number() as u64, lead.look.load(Relaxed) as u64);
         lead.body_files();
@@ -2282,6 +2290,7 @@ unsafe extern "C" fn tick(_regs: *mut Regs) {
                 lead.skin_retry.store(0, Relaxed);
             }
         }
+        if lead.index == 0 { preview::closet::before_change(); }
         let key = settings::character(lead.index).key;
         let now = (key, settings::look(lead.index), settings::restore() || key == 0);
         let before = {
@@ -2291,12 +2300,12 @@ unsafe extern "C" fn tick(_regs: *mut Regs) {
         // What the run started with is no change.
         let Some(before) = before else { continue };
         if lead.index == 0 {
-            let live = lead.live_mandy();
+            let live = lead.live_wardrobe();
             let previous = WAS_LIVE.swap(live, Relaxed);
             if live != previous {
                 LIVE_REPORTS.store(0, Relaxed);
-                say(format_args!("BodyMix2.4: Mandy live wardrobe {}", if live { "enabled" } else { "disabled" }));
-                if !live && before == now && lead.body_theirs() && mandy_selected(0)
+                say(format_args!("BodyMix2.5: live wardrobe {}", if live { "enabled" } else { "disabled" }));
+                if !live && before == now && lead.body_theirs() && native_selected(0)
                     && settings::wardrobe(0) == Wardrobe::Off {
                     lead.put_on();
                 }
@@ -2322,6 +2331,7 @@ unsafe extern "C" fn tick(_regs: *mut Regs) {
         }
     }
     preview::tick(&LEADS[0]);
+    preview::closet::poll(&LEADS[0]);
     IN_TICK.store(false, Relaxed);
 }
 
@@ -2712,7 +2722,7 @@ pub fn research_scan() {
 
 /// Places the hooks, all at once with the game's other threads held.
 pub fn install(base: usize) -> Result<(), String> {
-    say(format_args!("BodyMix2.4: installing Mandy live wardrobe"));
+    say(format_args!("BodyMix2.5: installing four-character live wardrobe"));
     BASE.store(base, Relaxed);
     let mut patches: Vec<Patch> = vec![
         hook::hook_entry(base + APPLY_OUTFIT, &APPLY_OUTFIT_PROLOGUE, outfit_entered, "dress hook")?,
