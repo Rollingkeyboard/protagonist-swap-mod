@@ -148,7 +148,7 @@ fn under(lead: usize) -> Vec<Item> {
     }
     let mut list = vec![Item::Outfit(lead), Item::Wardrobe(lead), Item::Moves(lead)];
     // PRIVATE build: the voice toggle lives in Lucia's card, and only while she plays as Vicki.
-    if lead == 0 && settings::character(0).id == "vicki" {
+    if lead == 0 {
         list.push(Item::Voice);
     }
     list
@@ -273,8 +273,8 @@ fn item_text(item: Item) -> (&'static str, String) {
             let look = if n == 0 { settings::look(lead) } else { settings::look(lead).min(n - 1) };
             ("Outfit", if n == 0 { look.to_string() } else if look >= own { "Base skin".into() } else { format!("{look} of {}", n - 1) })
         }
-        Item::Wardrobe(lead) if settings::body_theirs(lead) => ("Wardrobe", "Not used".into()),
-        Item::Wardrobe(lead) => ("Wardrobe", on_off(settings::wardrobe(lead) != Wardrobe::Off)),
+        Item::Wardrobe(lead) if settings::body_theirs(lead) && !settings::mandy_live(lead) => ("Wardrobe", "Not used".into()),
+        Item::Wardrobe(lead) => (if settings::mandy_live(lead) {"Live Wardrobe"} else {"Wardrobe"}, on_off(settings::wardrobe(lead) != Wardrobe::Off)),
         Item::Moves(lead) => (
             "Moves",
             match settings::moves(lead) {
@@ -285,7 +285,7 @@ fn item_text(item: Item) -> (&'static str, String) {
         ),
         Item::Places => ("Swap places", on_off(settings::swap_places())),
         Item::Mod => ("Mod", on_off(!settings::restore())),
-        Item::Voice => ("Vicki voice", on_off(settings::voice())),
+        Item::Voice => ("Voice", settings::voice_label().into()),
         Item::MenuKey => ("Menu key", if CAPTURE.load(Relaxed) { "Press a key...".into() } else { settings::menu_key_name() }),
         Item::OwnBody => ("Own body", on_off(settings::own_body())),
     }
@@ -300,7 +300,7 @@ fn item_help(item: Item) -> String {
             n => format!("One of {}'s own {n} outfits", short_name(lead)),
         },
         Item::Wardrobe(lead) => {
-            if settings::body_theirs(lead) {
+            if settings::body_theirs(lead) && !settings::mandy_live(lead) {
                 "Not used while Own body is on (last row)".into()
             } else if settings::wardrobe(lead) == Wardrobe::Off {
                 format!("{} stays in the outfit above", short_name(lead))
@@ -320,9 +320,15 @@ fn item_help(item: Item) -> String {
                 "The game's own one stays as they are".into()
             }
         }
-        Item::OwnBody => "Characters use their own skeleton: no wardrobe, partner scenes may break; after a load".into(),
+        Item::OwnBody => "Own skeleton after loading. Live wardrobe for Mandy only.".into(),
         Item::Mod => if settings::restore() { "Lucia and Jason are as the game has them" } else { "On" }.into(),
-        Item::Voice => voice_help(settings::voice(), settings::restore(), settings::character(0).id).into(),
+        Item::Voice => match settings::voice_label() {
+            "Mandy" if !crate::SELF_PATH.get().is_some_and(|p|p.with_file_name("mandy-voice.pack").is_file()) => "Missing mandy-voice.pack; using original lines",
+            "Lucia" => "Original lines; reload for cached dialogue",
+            mode if (mode=="Mandy") != crate::voice::mandy_loaded() => "Restart Darner to switch voice packs",
+            "Auto" => voice_help(settings::voice(), settings::restore(), settings::character(0).id),
+            _ => "Independent voice; reload for cached dialogue",
+        }.into(),
         Item::MenuKey => {
             if CAPTURE.load(Relaxed) {
                 if PAD.load(Relaxed) {
@@ -372,7 +378,7 @@ fn change(item: Item, step: i32) {
             crate::log(&format!("menu: {}'s look {look}", lead_name(lead)));
         }
         // It does nothing on a character's own body: the setting stays as it was.
-        Item::Wardrobe(lead) if settings::body_theirs(lead) => {}
+        Item::Wardrobe(lead) if settings::body_theirs(lead) && !settings::mandy_live(lead) => {}
         Item::Wardrobe(lead) => {
             // Lucia's ON is what was AUTO: the wardrobe's things go on, an outfit the game makes
             // for Lucia herself does not.
@@ -398,8 +404,8 @@ fn change(item: Item, step: i32) {
             crate::log(&format!("menu: characters' own bodies (very experimental) {}", if settings::own_body() { "ON" } else { "OFF" }));
         }
         Item::Voice => {
-            settings::set_voice(!settings::voice());
-            crate::log(&format!("menu: vicki voice {}", if settings::voice() { "ON" } else { "OFF" }));
+            settings::cycle_voice(step);
+            crate::log(&format!("menu: voice {}", settings::voice_label()));
         }
         Item::MenuKey => {
             CAPTURE.store(true, Relaxed);

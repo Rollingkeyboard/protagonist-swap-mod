@@ -135,6 +135,7 @@ pub(crate) fn start(self_path: PathBuf) {
     unsafe {
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, start as *const () as *const u16, &mut pinned);
     }
+    MANDY_PACK.store(crate::settings::start_mandy(&self_path), std::sync::atomic::Ordering::Relaxed);
     let _ = SELF_PATH.set(self_path);
     let _ = START.set(Instant::now());
     unsafe {
@@ -415,10 +416,10 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
 }
 
 fn load_pack(cfg: &ini::Cfg) -> Option<Pack> {
-    let mut path = resolve(&cfg.pack);
+    let mut path = if mandy_loaded() { resolve("mandy-voice.pack") } else { resolve(&cfg.pack) };
     let t0 = Instant::now();
     // One-file build: with no pack file beside the DLL, use the pack carried inside the DLL.
-    let inside = !path.exists() && SELF_PATH.get().is_some();
+    let inside = !mandy_loaded() && !path.exists() && SELF_PATH.get().is_some();
     if inside {
         path = SELF_PATH.get().unwrap().clone();
     }
@@ -768,3 +769,6 @@ mod tests {
         eprintln!("story000.rpf size {size} fileid {id} crc32[0,4096) 0x{:08x}", crate::voice::crc::crc32(&b));
     }
 }
+
+static MANDY_PACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) fn mandy_loaded() -> bool { MANDY_PACK.load(std::sync::atomic::Ordering::Relaxed) }
