@@ -859,7 +859,7 @@ impl Lead {
     /// `appearance`: the look picked, unless what is asked for is that look, one of the
     /// character's own ordinary looks (the game's own ped of that character keeps its looks),
     /// or a single piece the game adds.
-    fn body_worn(&self, appearance: u64, ped: u64) -> Option<u64> {
+    fn body_worn(&self, appearance: u64, ped: u64, from_wrapper: bool) -> Option<u64> {
         let look = self.look.load(Relaxed) as u64;
         if look == 0 || appearance < 0x1_0000 {
             return None;
@@ -872,18 +872,24 @@ impl Lead {
         if kind == 1 || (kind == 4 && filed as usize == self.filed.load(Relaxed)) {
             return None;
         }
-        // Only the local Mandy gets wardrobe previews. Let the original dress
-        // request apply immediately, with no per-frame preset rewrite.
-        if kind == 3 && self.live_mandy() && ped != 0 && ped == local_player() {
+        // The caller has already matched Mandy's actual model. Fitting rooms can
+        // dress a different ped via the normal wardrobe wrapper. Never persist its
+        // address or copy the preview onto the player (cancel must still work).
+        if kind == 3 && self.live_mandy() {
+            let player = local_player();
+            let route = wardrobe_target(ped, player, from_wrapper);
             let pieces = look_pieces(appearance);
             let items = pieces.as_deref().unwrap_or_default();
-            let pass = mandy_complete(items);
+            let pass = route.is_some() && mandy_complete(items);
             if LIVE_REPORTS.fetch_add(1, Relaxed) < 120 {
                 let matches = MANDY_COMMON.iter().filter(|id| items.contains(&(**id, 0x44e21c90))).count();
-                say(format_args!("BodyMix2: {} common={matches}/26 total={} lucia={}",
-                    if pass { "pass" } else { "preset" }, items.len(), lucias_body(items)));
+                say(format_args!("BodyMix2.2: {} target={} common={matches}/26 total={} lucia={} ped={ped:#x} player={player:#x}",
+                    if pass { "pass" } else { "preset" }, route.unwrap_or("other"), items.len(), lucias_body(items)));
             }
-            return if pass { None } else { Some(look) };
+            if route.is_some() {
+                return if pass { None } else { Some(look) };
+            }
+            // Unrelated calls retain the original no-flicker handling below.
         }
         // Test 26 (2026-12-09): a story script that re-dresses the lead over and over (the pendant
         // loop) made the lead flicker with Body: Theirs, with the wardrobe on or off: this path
@@ -1059,6 +1065,20 @@ const MANDY_COMMON: [u32; 26] = [
 static LIVE_REPORTS: AtomicUsize = AtomicUsize::new(0);
 static WAS_LIVE: AtomicBool = AtomicBool::new(false);
 
+// A non-player request is only a preview candidate. The same wrapper can
+// be used elsewhere, so the full component check remains mandatory.
+fn wardrobe_target(ped: u64, player: u64, from_wrapper: bool) -> Option<&'static str> {
+    if ped == 0 {
+        None
+    } else if ped == player {
+        Some("player")
+    } else if from_wrapper {
+        Some("preview-candidate")
+    } else {
+        None
+    }
+}
+
 fn mandy_complete(pieces: &[(u32,u32)]) -> bool {
     !lucias_body(pieces) && MANDY_COMMON.iter().all(|id| pieces.contains(&(*id, 0x44e21c90)))
 }
@@ -1078,6 +1098,15 @@ impl Lead {
 #[cfg(test)]
 mod live_tests {
     use super::*;
+    #[test]
+    fn wardrobe_routes() {
+        assert_eq!(wardrobe_target(1, 1, false), Some("player"));
+        assert_eq!(wardrobe_target(2, 1, true), Some("preview-candidate"));
+        assert_eq!(wardrobe_target(2, 0, true), Some("preview-candidate"));
+        assert_eq!(wardrobe_target(2, 1, false), None);
+        assert_eq!(wardrobe_target(0, 0, true), None);
+    }
+
     #[test]
     fn changed_clothes_keep_common_parts() {
         let mut items: Pieces = MANDY_COMMON.iter().map(|id| (*id, 0x44e21c90)).collect();
@@ -1274,7 +1303,7 @@ unsafe extern "C" fn outfit_entered(regs: *mut Regs) {
         // "Body: theirs": a ped of the character's own model, which the lead is built from.
         if let Some(lead) = record.and_then(|r| LEADS.iter().find(|l| l.body_theirs() && r != 0 && l.body_record() as u64 == r
             && (l.mixed_record.load(Relaxed) == 0 || regs.rcx == local_player()))) {
-            if let Some(look) = lead.body_worn(regs.rdx, regs.rcx) {
+            if let Some(look) = lead.body_worn(regs.rdx, regs.rcx, regs.ret == at(WRAPPER_DRESS_SITE + 5) as u64) {
                 lead.body_files();
                 wears_said(lead, "body: theirs: dressed in the look picked", regs.rdx, regs.rcx, regs.ret);
                 regs.rdx = look;
@@ -2255,7 +2284,7 @@ unsafe extern "C" fn tick(_regs: *mut Regs) {
             let previous = WAS_LIVE.swap(live, Relaxed);
             if live != previous {
                 LIVE_REPORTS.store(0, Relaxed);
-                say(format_args!("BodyMix2: Mandy live wardrobe {}", if live { "enabled" } else { "disabled" }));
+                say(format_args!("BodyMix2.2: Mandy live wardrobe {}", if live { "enabled" } else { "disabled" }));
                 if !live && before == now && lead.body_theirs() && mandy_selected(0)
                     && settings::wardrobe(0) == Wardrobe::Off {
                     lead.put_on();
@@ -2671,7 +2700,7 @@ pub fn research_scan() {
 
 /// Places the hooks, all at once with the game's other threads held.
 pub fn install(base: usize) -> Result<(), String> {
-    say(format_args!("BodyMix2: installing Mandy live wardrobe"));
+    say(format_args!("BodyMix2.2: installing Mandy live wardrobe"));
     BASE.store(base, Relaxed);
     let mut patches: Vec<Patch> = vec![
         hook::hook_entry(base + APPLY_OUTFIT, &APPLY_OUTFIT_PROLOGUE, outfit_entered, "dress hook")?,
