@@ -269,8 +269,8 @@ fn item_help(item: Item) -> String {
             }
         }
         Item::Body(lead) => {
-            if let Some(c) = settings::donor(lead) {
-                format!("{} look on {} skeleton (test). Save and reload.", short_name(lead), c.name)
+            if settings::supports_mix(lead) {
+                crate::wears::preview::hint().into()
             } else if settings::body_theirs(lead) {
                 format!("{}'s own body, as {}; load a save to switch body", short_name(lead), lead_name(lead))
             } else {

@@ -23,6 +23,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use crate::hook::{self, Patch, Regs};
 use crate::mem;
 use crate::settings::{self, Wardrobe};
+#[path = "preview.rs"]
+pub(crate) mod preview;
 
 fn say(text: std::fmt::Arguments) {
     crate::log(&text.to_string());
@@ -424,7 +426,8 @@ impl Lead {
     fn dress_player(&self, look: usize, what: &str) -> bool {
         let player = local_player();
         let model = mem::u64(player as usize + 0x20);
-        let theirs = self.body_theirs() && model == Some(self.body_record() as u64);
+        let theirs = (self.body_theirs() || (self.index == 0 && settings::supports_mix(0)))
+            && self.body_record() != 0 && model == Some(self.body_record() as u64);
         if player == 0 || (model != Some(self.record.load(Relaxed) as u64) && !theirs) {
             say(format_args!("  the player is not {} now: it shows when the game next dresses them", self.name));
             return true;
@@ -516,6 +519,17 @@ impl Lead {
             return None;
         };
         let pieces: Pieces = whole.iter().filter(|p| !BASE_SKIN_OFF.contains(&p.0)).copied().collect();
+        let out = self.compose_custom(&pieces, filed)?;
+        say(format_args!("{} wears: {who} base skin, {} pieces", self.name, pieces.len()));
+        if let Ok(mut held) = self.wearing_pieces.lock() {
+            *held = pieces;
+        }
+        self.skin_made.store(true, Relaxed);
+        Some(out)
+    }
+
+    // Preview has its own Lead storage; its state cannot overwrite the base skin.
+    fn compose_custom(&self, pieces: &Pieces, filed: u32) -> Option<[u8;16]> {
         let c = composer();
         let mut out = Sixteen([0; 16]);
         let (place, blocks) = (Sixteen([0; 16]), [[0u8; 32]; 2]);
@@ -543,7 +557,7 @@ impl Lead {
             }
             if state != 0 {
                 (c.clear)(state);
-                for piece in &pieces {
+                for piece in pieces {
                     let pair = [piece.0, piece.1];
                     (c.add)(pair.as_ptr(), state, 0, 0);
                 }
@@ -559,23 +573,7 @@ impl Lead {
             }
             (c.unlock)(c.the_lock);
         }
-        say(format_args!(
-            "{} wears: {who}'s base skin: look {} has {} pieces, {} left out, {} put together: {}",
-            self.name,
-            count - 1,
-            whole.len(),
-            whole.len() - pieces.len(),
-            pieces.len(),
-            if made { format!("the look made is {:02x?}", &out.0[..12]) } else { "no look came of it".to_string() }
-        ));
-        if !made {
-            return None;
-        }
-        if let Ok(mut held) = self.wearing_pieces.lock() {
-            *held = pieces;
-        }
-        self.skin_made.store(true, Relaxed);
-        Some(out.0)
+        made.then_some(out.0)
     }
 
     /// In a new session the base skin's look is gone with the session before: made again at
@@ -883,7 +881,7 @@ impl Lead {
             let pass = route.is_some() && mandy_complete(items);
             if LIVE_REPORTS.fetch_add(1, Relaxed) < 120 {
                 let matches = MANDY_COMMON.iter().filter(|id| items.contains(&(**id, 0x44e21c90))).count();
-                say(format_args!("BodyMix2.2: {} target={} common={matches}/26 total={} lucia={} ped={ped:#x} player={player:#x}",
+                say(format_args!("BodyMix2.3: {} target={} common={matches}/26 total={} lucia={} ped={ped:#x} player={player:#x}",
                     if pass { "pass" } else { "preset" }, route.unwrap_or("other"), items.len(), lucias_body(items)));
             }
             if route.is_some() {
@@ -1298,6 +1296,9 @@ unsafe extern "C" fn outfit_entered(regs: *mut Regs) {
         return;
     }
     ready_early();
+    if preview::own_request(regs.rcx, regs.rdx) {
+        return;
+    }
     let record = mem::u64(regs.rcx as usize + 0x20);
     let Some(lead) = record.and_then(lead_of_record) else {
         // "Body: theirs": a ped of the character's own model, which the lead is built from.
@@ -2166,9 +2167,13 @@ unsafe extern "C" fn build_entered(regs: *mut Regs) {
         body_give_back(Some(lead.index), false);
     }
     own_moves(lead, !(wearing && lead.body_theirs()) && !settings::restore());
+    if lead.index == 0 { preview::reset(); }
     if wearing && lead.body_theirs() {
         // "Body: theirs": the model's number is the character's, the look the one picked.
         lead.resolve_body();
+        if lead.index == 0 {
+            say(format_args!("BodyMix2.3: build requested model={} appearance={}",lead.body_number(),settings::character(0).id));
+        }
         let (other, look) = (lead.body_number() as u64, lead.look.load(Relaxed) as u64);
         lead.body_files();
         body_lend(lead);
@@ -2191,6 +2196,7 @@ unsafe extern "C" fn create_entered(_regs: *mut Regs) {
     if IN_TICK.load(Relaxed) {
         return;
     }
+    preview::reset();
     // Research: the watch on add-a-piece writes its lines anew in each session.
     if let Ok(mut added) = ADDED.lock() {
         added.0 = 0;
@@ -2284,7 +2290,7 @@ unsafe extern "C" fn tick(_regs: *mut Regs) {
             let previous = WAS_LIVE.swap(live, Relaxed);
             if live != previous {
                 LIVE_REPORTS.store(0, Relaxed);
-                say(format_args!("BodyMix2.2: Mandy live wardrobe {}", if live { "enabled" } else { "disabled" }));
+                say(format_args!("BodyMix2.3: Mandy live wardrobe {}", if live { "enabled" } else { "disabled" }));
                 if !live && before == now && lead.body_theirs() && mandy_selected(0)
                     && settings::wardrobe(0) == Wardrobe::Off {
                     lead.put_on();
@@ -2310,6 +2316,7 @@ unsafe extern "C" fn tick(_regs: *mut Regs) {
             }
         }
     }
+    preview::tick(&LEADS[0]);
     IN_TICK.store(false, Relaxed);
 }
 
@@ -2700,7 +2707,7 @@ pub fn research_scan() {
 
 /// Places the hooks, all at once with the game's other threads held.
 pub fn install(base: usize) -> Result<(), String> {
-    say(format_args!("BodyMix2.2: installing Mandy live wardrobe"));
+    say(format_args!("BodyMix2.3: installing Mandy live wardrobe"));
     BASE.store(base, Relaxed);
     let mut patches: Vec<Patch> = vec![
         hook::hook_entry(base + APPLY_OUTFIT, &APPLY_OUTFIT_PROLOGUE, outfit_entered, "dress hook")?,
