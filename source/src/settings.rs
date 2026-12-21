@@ -108,6 +108,35 @@ static RECENT: Mutex<[Vec<&'static str>; LEADS]> = Mutex::new([Vec::new(), Vec::
 /// all, where otherwise the lead keeps their own model and wears the character's look. Off
 /// unless the file or the menu says so. See `wears::build_entered`.
 static BODY: [AtomicBool; LEADS] = [AtomicBool::new(false), AtomicBool::new(false)];
+// Preserve the old own/theirs keys. A named skeleton is only used by Lucia.
+const BODIES: [&str; 6] = ["own", "theirs", "vicki", "mandy", "baelux", "roxy"];
+static BODY_PICK: AtomicUsize = AtomicUsize::new(0);
+
+fn body_index(id: &str) -> usize {
+    BODIES.iter().position(|s| *s == id).unwrap_or(0)
+}
+
+pub fn supports_mix(lead: usize) -> bool {
+    lead == 0 && body_index(character(0).id) >= 2
+}
+
+pub fn donor(lead: usize) -> Option<&'static Character> {
+    if !supports_mix(lead) { return None; }
+    let pick = BODY_PICK.load(Relaxed);
+    if pick < 2 { return None; }
+    roster(0).iter().find(|c| c.id == BODIES[pick])
+}
+
+pub fn cycle_body(lead: usize, step: i32) {
+    if !supports_mix(lead) {
+        set_body(lead, !body_theirs(lead));
+        return;
+    }
+    let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
+    let next = (BODY_PICK.load(Relaxed) as i32 + step).rem_euclid(BODIES.len() as i32);
+    BODY_PICK.store(next as usize, Relaxed);
+    save();
+}
 /// Whether the body switch is offered at all. Off since alpha 1.5 test 6: on test 4 it worked
 /// (a new game with Lucia built from Raul's model and Jason from Vicki's), but the lead built
 /// that way had no voice once rebuilt, no melee, and a red health bar until a save and load
@@ -216,11 +245,15 @@ fn recent_text(lead: usize) -> String {
 
 /// Whether the lead is to be built from the character's own model (experimental).
 pub fn body_theirs(lead: usize) -> bool {
-    BODY_SWITCH && BODY[lead].load(Relaxed)
+    BODY_SWITCH && if lead == 0 {
+        let pick = BODY_PICK.load(Relaxed);
+        pick == 1 || (pick >= 2 && supports_mix(lead))
+    } else { BODY[lead].load(Relaxed) }
 }
 
 /// What the file says of the body switch, kept as it is while the switch is not offered.
 fn body_text(lead: usize) -> &'static str {
+    if lead == 0 { return BODIES[BODY_PICK.load(Relaxed)]; }
     if BODY[lead].load(Relaxed) { "theirs" } else { "own" }
 }
 /// Both leads start as themselves; a character is chosen in the menu.
@@ -370,7 +403,7 @@ pub fn reload() -> Option<String> {
             ),
             "jason_wardrobe" => WARDROBE[1].store(if matches!(v.as_str(), "off" | "0") { 0 } else { 1 }, Relaxed),
             "swap_places" => PLACES.store(matches!(v.as_str(), "on" | "1"), Relaxed),
-            "lucia_body" => BODY[0].store(v == "theirs", Relaxed),
+            "lucia_body" => BODY_PICK.store(body_index(&v), Relaxed),
             "jason_body" => BODY[1].store(v == "theirs", Relaxed),
             "lend_extra" => {
                 let list: Vec<usize> = v.split(',').filter_map(|x| usize::from_str_radix(x.trim().trim_start_matches("0x").trim_start_matches('+'), 16).ok()).collect();
@@ -486,8 +519,33 @@ pub fn set_wardrobe(lead: usize, w: Wardrobe) {
 
 pub fn set_body(lead: usize, theirs: bool) {
     let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
+    if lead == 0 { BODY_PICK.store(usize::from(theirs), Relaxed); }
     BODY[lead].store(theirs, Relaxed);
     save();
+}
+
+#[cfg(test)]
+mod body_tests {
+    use super::*;
+    #[test]
+    fn independent_roster_and_legacy_modes() {
+        assert_eq!(body_index("unknown"), 0);
+        for face in &BODIES[2..] {
+            CHARACTER[0].store(roster(0).iter().position(|c| c.id == *face).unwrap(), Relaxed);
+            for id in BODIES {
+                BODY_PICK.store(body_index(id), Relaxed);
+                assert_eq!(body_text(0), id);
+                assert_eq!(character(0).id, *face);
+                assert_eq!(body_theirs(0), id != "own");
+                assert_eq!(donor(0).map(|c| c.id), (body_index(id) >= 2).then_some(id));
+                assert!(donor(1).is_none());
+            }
+        }
+        CHARACTER[0].store(0, Relaxed);
+        assert!(!body_theirs(0));
+        assert!(donor(0).is_none());
+        BODY_PICK.store(0, Relaxed);
+    }
 }
 
 pub fn set_swap_places(on: bool) {

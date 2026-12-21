@@ -234,7 +234,9 @@ fn item_text(item: Item) -> (&'static str, String) {
             ("Outfit", if n == 0 { look.to_string() } else if look >= own { "Base skin".into() } else { format!("{look} of {}", n - 1) })
         }
         Item::Wardrobe(lead) => ("Wardrobe", on_off(settings::wardrobe(lead) != Wardrobe::Off)),
-        Item::Body(lead) => ("Body", if settings::body_theirs(lead) { "Theirs".into() } else { format!("{}'s own", lead_name(lead)) }),
+        Item::Body(lead) => ("Body", if let Some(c) = settings::donor(lead) {
+            c.name.into()
+        } else if settings::body_theirs(lead) { "Theirs".into() } else { format!("{}'s own", lead_name(lead)) }),
         Item::Moves(lead) => (
             "Moves",
             match settings::moves(lead) {
@@ -265,7 +267,9 @@ fn item_help(item: Item) -> String {
             }
         }
         Item::Body(lead) => {
-            if settings::body_theirs(lead) {
+            if let Some(c) = settings::donor(lead) {
+                format!("{} look on {} skeleton (test). Save and reload.", short_name(lead), c.name)
+            } else if settings::body_theirs(lead) {
                 format!("{}'s own body, as {}; load a save to switch body", short_name(lead), lead_name(lead))
             } else {
                 format!("{}'s look on {}'s own skeleton", short_name(lead), lead_name(lead))
@@ -328,8 +332,8 @@ fn change(item: Item, step: i32) {
             crate::log(&format!("menu: {}'s wardrobe {}", lead_name(lead), if w == Wardrobe::Off { "OFF" } else { "ON" }));
         }
         Item::Body(lead) => {
-            settings::set_body(lead, !settings::body_theirs(lead));
-            crate::log(&format!("menu: {}'s body: {}", lead_name(lead), if settings::body_theirs(lead) { "the character's (experimental)" } else { "their own" }));
+            settings::cycle_body(lead, step);
+            crate::log(&format!("menu: {} body: {}", lead_name(lead), settings::donor(lead).map(|c| c.id).unwrap_or(if settings::body_theirs(lead) { "theirs" } else { "own" })));
         }
         Item::Moves(lead) => {
             settings::set_moves(lead, (i32::from(settings::moves(lead)) + step).rem_euclid(3) as u8);

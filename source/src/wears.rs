@@ -139,6 +139,8 @@ pub struct Lead {
     /// dressed as the lead. `NO_MODEL` and 0 while no character is taken.
     other_number: AtomicUsize,
     other_record: AtomicUsize,
+    mixed_record: AtomicUsize,
+    mixed_number: AtomicUsize,
     /// Cleared when a session starts: the lead's own look's files are then asked for again
     /// for the character's model.
     stand_in_asked: AtomicBool,
@@ -181,6 +183,8 @@ impl Lead {
             other: AtomicU64::new(0),
             other_number: AtomicUsize::new(NO_MODEL as usize),
             other_record: AtomicUsize::new(0),
+            mixed_record: AtomicUsize::new(0),
+            mixed_number: AtomicUsize::new(NO_MODEL as usize),
             stand_in_asked: AtomicBool::new(false),
             body_asked: AtomicBool::new(false),
             filed: AtomicUsize::new(0),
@@ -336,6 +340,8 @@ impl Lead {
     /// Takes the character of `key`: counts its looks, takes the one asked for into our 16
     /// bytes, and has the game load that look's files for the lead's model.
     fn take(&self, key: u64) -> bool {
+        self.mixed_record.store(0, Relaxed);
+        self.body_asked.store(false, Relaxed);
         let who = settings::character(self.index).name;
         self.other_number.store(NO_MODEL as usize, Relaxed);
         self.other_record.store(0, Relaxed);
@@ -418,7 +424,7 @@ impl Lead {
     fn dress_player(&self, look: usize, what: &str) -> bool {
         let player = local_player();
         let model = mem::u64(player as usize + 0x20);
-        let theirs = self.body_theirs() && model == Some(self.other_record.load(Relaxed) as u64);
+        let theirs = self.body_theirs() && model == Some(self.body_record() as u64);
         if player == 0 || (model != Some(self.record.load(Relaxed) as u64) && !theirs) {
             say(format_args!("  the player is not {} now: it shows when the game next dresses them", self.name));
             return true;
@@ -886,18 +892,53 @@ impl Lead {
         Some(look)
     }
 
+    fn body_record(&self) -> usize {
+        match self.mixed_record.load(Relaxed) {
+            0 => self.other_record.load(Relaxed),
+            record => record,
+        }
+    }
+
+    fn body_number(&self) -> usize {
+        if self.mixed_record.load(Relaxed) == 0 {
+            self.other_number.load(Relaxed)
+        } else {
+            self.mixed_number.load(Relaxed)
+        }
+    }
+
+    // Resolve on the game thread, when the lead is rebuilt. Keep the selected
+    // appearance, its outfit catalogue and the original NPC records independent.
+    fn resolve_body(&self) {
+        let face = settings::character(self.index);
+        let requested = settings::donor(self.index).filter(|c| c.key != face.key);
+        let model = requested.and_then(|c| lookup(c.key))
+            .filter(|m| m.number != NO_MODEL && m.record >= 0x1_0000);
+        let record = model.as_ref().map_or(0, |m| m.record);
+        if let Some(m) = model {
+            self.mixed_number.store(m.number as usize, Relaxed);
+        }
+        if self.mixed_record.swap(record, Relaxed) != record {
+            self.body_asked.store(false, Relaxed);
+        }
+        if let Some(c) = requested {
+            say(format_args!("BodyMix: look={} requested={} resolved={} model={}",
+                face.id, c.id, if record == 0 { face.id } else { c.id }, self.body_number()));
+        }
+    }
+
     /// "Body: theirs": has the game load the look's files for the character's own model, once
     /// a session.
     fn body_files(&self) {
         if self.body_asked.swap(true, Relaxed) {
             return;
         }
-        ask_files(self.other_number.load(Relaxed) as u32, self.files_look());
+        ask_files(self.body_number() as u32, self.files_look());
         say(format_args!(
             "{} wears: body: theirs (experimental): the look's files were asked for, for {}'s own model {}",
             self.name,
             settings::character(self.index).name,
-            self.other_number.load(Relaxed)
+            self.body_number()
         ));
     }
     /// "Swap places" (alpha 1.3): whether peds of the character this lead plays as are to be
@@ -1168,7 +1209,8 @@ unsafe extern "C" fn outfit_entered(regs: *mut Regs) {
     let record = mem::u64(regs.rcx as usize + 0x20);
     let Some(lead) = record.and_then(lead_of_record) else {
         // "Body: theirs": a ped of the character's own model, which the lead is built from.
-        if let Some(lead) = record.and_then(|r| LEADS.iter().find(|l| l.body_theirs() && r != 0 && l.other_record.load(Relaxed) as u64 == r)) {
+        if let Some(lead) = record.and_then(|r| LEADS.iter().find(|l| l.body_theirs() && r != 0 && l.body_record() as u64 == r
+            && (l.mixed_record.load(Relaxed) == 0 || regs.rcx == local_player()))) {
             if let Some(look) = lead.body_worn(regs.rdx) {
                 lead.body_files();
                 wears_said(lead, "body: theirs: dressed in the look picked", regs.rdx, regs.rcx, regs.ret);
@@ -1885,7 +1927,7 @@ static LENT: Mutex<[Option<Lent>; 2]> = Mutex::new([None, None]);
 
 /// The lead is about to be built from the character's own model: see above.
 fn body_lend(lead: &Lead) {
-    let (own, other) = (lead.record.load(Relaxed), lead.other_record.load(Relaxed));
+    let (own, other) = (lead.record.load(Relaxed), lead.body_record());
     if own < 0x1_0000 || other < 0x1_0000 || own == other {
         return;
     }
@@ -2026,13 +2068,16 @@ unsafe extern "C" fn build_entered(regs: *mut Regs) {
     };
     let wearing = lead.wearing();
     if !(wearing && lead.body_theirs()) {
+        lead.mixed_record.store(0, Relaxed);
+        lead.body_asked.store(false, Relaxed);
         // Built as themselves, or in a look on their own model: nothing of theirs stays lent.
         body_give_back(Some(lead.index), false);
     }
     own_moves(lead, !(wearing && lead.body_theirs()) && !settings::restore());
     if wearing && lead.body_theirs() {
         // "Body: theirs": the model's number is the character's, the look the one picked.
-        let (other, look) = (lead.other_number.load(Relaxed) as u64, lead.look.load(Relaxed) as u64);
+        lead.resolve_body();
+        let (other, look) = (lead.body_number() as u64, lead.look.load(Relaxed) as u64);
         lead.body_files();
         body_lend(lead);
         wears_said(lead, "body: theirs (experimental): built from the character's own model, in the look picked", regs.rdx, 0, regs.ret);
