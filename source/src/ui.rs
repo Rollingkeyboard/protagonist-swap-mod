@@ -233,7 +233,7 @@ fn item_text(item: Item) -> (&'static str, String) {
             let look = if n == 0 { settings::look(lead) } else { settings::look(lead).min(n - 1) };
             ("Outfit", if n == 0 { look.to_string() } else if look >= own { "Base skin".into() } else { format!("{look} of {}", n - 1) })
         }
-        Item::Wardrobe(lead) => ("Wardrobe", on_off(settings::wardrobe(lead) != Wardrobe::Off)),
+        Item::Wardrobe(lead) => (if crate::wears::mandy_selected(lead) { "Live Wardrobe" } else { "Wardrobe" }, on_off(settings::wardrobe(lead) != Wardrobe::Off)),
         Item::Body(lead) => ("Body", if let Some(c) = settings::donor(lead) {
             c.name.into()
         } else if settings::body_theirs(lead) { "Theirs".into() } else { format!("{}'s own", lead_name(lead)) }),
@@ -262,6 +262,8 @@ fn item_help(item: Item) -> String {
         Item::Wardrobe(lead) => {
             if settings::wardrobe(lead) == Wardrobe::Off {
                 format!("{} stays in the outfit above", short_name(lead))
+            } else if crate::wears::mandy_selected(lead) {
+                "Try clothes in shops or the wardrobe. Off restores preset.".into()
             } else {
                 format!("Clothes from the game's wardrobe and shops go on {}", short_name(lead))
             }
