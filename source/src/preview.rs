@@ -1,112 +1,55 @@
-// BodyMix 2.3: transient visual preview. Skeleton selection remains build-time.
+// Local visual switching on the existing player. Never recreate or transfer control of a ped.
 use super::*;
 use std::time::{Duration, Instant};
 type Part = (u32, u32);
-// Mandy's heads and eyes entries from the local outfit category table.
+type Face = [Part; 2];
 const HEAD: Part = (0xda41b1ae, 0x44e21c90);
 const EYES: Part = (0x9342c964, 0x44e21c90);
+const HEAD_CAT: u32 = 0x378ad10c;
+const EYE_CAT: u32 = 0xea24b45e;
 static SESSION: AtomicUsize = AtomicUsize::new(0);
 static STATUS: AtomicUsize = AtomicUsize::new(0);
 static REQUEST: AtomicU64 = AtomicU64::new(0);
 static SCRATCH: Lead = Lead::new(0, "Preview", 0);
+static PLAYER: Mutex<Option<(u64, usize, u32)>> = Mutex::new(None);
 static SLOT: Mutex<Option<Pending>> = Mutex::new(None);
-#[derive(PartialEq, Eq, Clone, Copy)]
-struct Choice {
-    session: usize,
-    ped: u64,
-    record: usize,
-    face: u64,
-    body: u64,
-    outfit: usize,
-}
-struct Pending {
-    choice: Choice,
-    due: Instant,
-    tries: usize,
-    done: bool,
-    donor: Sixteen,
-    result: Sixteen,
-    prepared: bool,
-}
 pub(super) fn reset() {
-    SCRATCH.skin_stale.store(true, Relaxed);
     SESSION.fetch_add(1, Relaxed);
+    SCRATCH.skin_stale.store(true, Relaxed);
+    if let Ok(mut p) = PLAYER.lock() {
+        *p = None;
+    }
     STATUS.store(0, Relaxed);
 }
-pub(crate) fn hint() -> &'static str {
-    match STATUS.load(Relaxed) {
-        1 => "Preparing preview. Skeleton changes on load.",
-        2 => "Preview accepted. Load a save for the skeleton.",
-        3 => "Face parts uncertain. Preview skipped.",
-        4 => "Preview unavailable. Check the log.",
-        5 => "Selected model active. Check appearance in game.",
-        6 => "Preview accepted on selected model.",
-        _ => "Body preview uses donor clothes. Skeleton on load.",
-    }
+pub(super) fn retained(ped: u64, record: usize) -> Option<u32> {
+    let (p, r, n) = (*PLAYER.lock().ok()?)?;
+    (p == ped && r == record && r != 0 && p != 0).then_some(n)
+}
+pub(super) fn current_number(lead: &Lead) -> u32 {
+    let p = local_player();
+    retained(p, mem::u64(p as usize + 0x20).unwrap_or(0) as usize)
+        .unwrap_or(lead.number.load(Relaxed) as u32)
+}
+pub(super) fn begin(ptr: usize) {
+    REQUEST.store(ptr as u64, Relaxed)
+}
+pub(super) fn end() {
+    REQUEST.store(0, Relaxed)
 }
 pub(super) fn own_request(ped: u64, look: u64) -> bool {
     look != 0 && REQUEST.load(Relaxed) == look && ped == local_player()
 }
-
-// Identify a slot only if the game's composer displaced exactly one component.
-fn displaced(before: &[Part], after: &[Part], probe: Part) -> Option<Part> {
-    if before.contains(&probe) {
-        return Some(probe);
+pub(crate) fn hint() -> &'static str {
+    match STATUS.load(Relaxed) {
+        1 => "Preparing look. Keep selection for a few seconds.",
+        2 => "Look requested. Checking worn items.",
+        3 => "Mix unavailable. Requested original look.",
+        4 => "Look not confirmed. See BodyMix2.4 log.",
+        5 => "Model active. Theirs follows the selected character.",
+        6 => "Head and donor items confirmed. Skeleton on load.",
+        7 => "Full look confirmed. Skeleton changes on load.",
+        _ => "Theirs switches full looks. Named body mixes parts.",
     }
-    if before.len() != after.len()
-        || !after.contains(&probe)
-        || after.iter().any(|p| *p != probe && !before.contains(p))
-    {
-        return None;
-    }
-    let mut lost = before.iter().filter(|p| !after.contains(p));
-    let item = *lost.next()?;
-    lost.next().is_none().then_some(item)
-}
-fn probe(parts: &Pieces, part: Part) -> Option<Part> {
-    // Known alternate keys from the same heads / eyes categories in Lucia's restore point.
-    let alt = if part == HEAD {
-        (0x144e6ee3, HEAD.1)
-    } else {
-        (0x9b098d4e, EYES.1)
-    };
-    if parts.contains(&alt) {
-        return (!parts.contains(&part)).then_some(alt);
-    }
-    if parts.contains(&part) {
-        return Some(part);
-    }
-    let c = composer();
-    let (mut id, mut reused) = (0u32, 0u8);
-    let mut answer = None;
-    // Same scratch-state lifetime and lock as look_pieces. Never edit the player's state.
-    unsafe {
-        (c.lock)(c.the_lock);
-        (c.alloc)(&mut id, &mut reused, 1);
-        if id != 0 && id != u32::MAX {
-            for first in [false, true] {
-                (c.clear)(id);
-                for p in std::iter::once(&part)
-                    .filter(|_| first)
-                    .chain(parts.iter())
-                    .chain(std::iter::once(&part).filter(|_| !first))
-                {
-                    (c.add)([p.0, p.1].as_ptr(), id, 0, 0);
-                }
-                let entry = (c.entry_of)(id) as usize;
-                if entry >= 0x10000 {
-                    answer = displaced(parts, &state_items(entry), part);
-                    if answer.is_some() {
-                        break;
-                    }
-                }
-            }
-            (c.clear)(id);
-            (c.release)(id);
-        }
-        (c.unlock)(c.the_lock);
-    }
-    answer
 }
 fn swap_parts(body: &[Part], old: [Part; 2], face: [Part; 2]) -> Option<Pieces> {
     if old[0] == old[1] || face[0] == face[1] || !old.iter().all(|p| body.contains(p)) {
@@ -126,42 +69,269 @@ fn swap_parts(body: &[Part], old: [Part; 2], face: [Part; 2]) -> Option<Pieces> 
     }
     Some(result)
 }
-fn prepare(p: &mut Pending, lead: &Lead, model: &Model) -> Result<(), &'static str> {
-    let source = look_pieces(lead.look.load(Relaxed) as u64).ok_or("source unreadable")?;
-    let ptr = p.donor.0.as_ptr() as usize;
-    let body = look_pieces(ptr as u64).ok_or("donor unreadable")?;
-    if !(8..=128).contains(&body.len()) || !(8..=128).contains(&source.len()) {
-        return Err("incomplete preset");
+
+// MetaPed data layout for 1.0.2.1 documented in ACDevkit/Kerosene src/metaped.cpp.
+// Read only the local player's equipped categories from the game thread.
+fn equipped(ped: u64) -> Option<Vec<(u32, u32)>> {
+    if ped < 0x10000 || ped != local_player() {
+        return None;
     }
-    let face = [
-        probe(&source, HEAD).ok_or("face head")?,
-        probe(&source, EYES).ok_or("face eyes")?,
-    ];
-    let old = [
-        probe(&body, HEAD).ok_or("body head")?,
-        probe(&body, EYES).ok_or("body eyes")?,
-    ];
-    let parts = swap_parts(&body, old, face).ok_or("ambiguous slots")?;
-    let filed = mem::u32(model.record + RECORD_WARDROBE).ok_or("no wardrobe")?;
-    p.result.0 = SCRATCH
-        .compose_custom(&parts, filed ^ 0x00230000)
-        .ok_or("compose failed")?;
-    let result = p.result.0.as_ptr() as usize;
-    let check = look_pieces(result as u64).ok_or("readback failed")?;
-    if check.len() != parts.len() || !parts.iter().all(|x| check.contains(x)) {
-        return Err("component mismatch");
+    let ecs = mem::u32(ped as usize + 0x9c)?;
+    if ecs == 0 || ecs == u32::MAX {
+        return None;
     }
-    say(format_args!("BodyMix2.3: verified composition head={:08x} eyes={:08x} donor_parts={} actual_skeleton_match={}",
-        face[0].0,face[1].0,parts.len()-2,model.record==p.choice.record));
-    let actual = if p.choice.record == lead.record.load(Relaxed) {
-        lead.number.load(Relaxed)
-    } else {
-        lead.body_number()
-    };
-    ask_files(actual as u32, result);
-    Ok(())
+    let addr = at(0x00fe83b0);
+    let mut sig = [0u8; 12];
+    if !mem::bytes(addr, &mut sig) || sig != [0x89, 0xc8, 0x25, 0, 0, 0x3e, 0, 0x3d, 0, 0, 6, 0] {
+        return None;
+    }
+    // SAFETY: checked build signature; call game's ECS lookup for its own live local player.
+    let meta = unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(u32) -> u64>(addr)(ecs) }
+        as usize;
+    let valid = |p: usize| (0x10000..0x7fff_ffff_f000).contains(&p);
+    if !valid(meta) {
+        return None;
+    }
+    let count = mem::u32(meta + 0x160)? as usize;
+    if !(2..=128).contains(&count) {
+        return None;
+    }
+    let mut items = Vec::with_capacity(count);
+    for i in 0..count {
+        let block = mem::u64(meta + 0x168 + (i / 3) * 8)? as usize;
+        if !valid(block) {
+            return None;
+        }
+        let def = mem::u64(block + (i % 3) * 0x28)? as usize;
+        if !valid(def) {
+            return None;
+        }
+        items.push((mem::u32(def + 0x50)?, mem::u32(def + 0x54)?));
+    }
+    (mem::u32(ped as usize + 0x9c) == Some(ecs)).then_some(items)
 }
 
+fn face_of(parts: &[Part], worn: &[(u32, u32)]) -> Option<Face> {
+    let get = |cat| {
+        let mut ids = worn.iter().filter(|x| x.1 == cat);
+        let id = ids.next()?.0;
+        if ids.next().is_some() {
+            return None;
+        }
+        let mut found = parts.iter().filter(|x| x.0 == id);
+        let p = *found.next()?;
+        found.next().is_none().then_some(p)
+    };
+    let pair = [get(HEAD_CAT)?, get(EYE_CAT)?];
+    (pair[0] != pair[1]).then_some(pair)
+}
+fn known(parts: &[Part]) -> Option<Face> {
+    let choices = [[HEAD, EYES], [(0x144e6ee3, HEAD.1), (0x9b098d4e, EYES.1)]];
+    let mut pairs = choices
+        .into_iter()
+        .filter(|pair| pair.iter().all(|p| parts.contains(p)));
+    let first = pairs.next()?;
+    pairs.next().is_none().then_some(first)
+}
+fn verify(parts: &[Part], face: Face, worn: &[(u32, u32)]) -> bool {
+    face_of(parts, worn) == Some(face) && parts.iter().all(|p| worn.iter().any(|q| q.0 == p.0))
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Choice {
+    session: usize,
+    ped: u64,
+    record: usize,
+    face: u64,
+    body: u64,
+    outfit: usize,
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Stage {
+    Start,
+    Source,
+    Donor,
+    Apply,
+    Confirm,
+    Done,
+}
+struct Pending {
+    choice: Choice,
+    due: Instant,
+    stage: Stage,
+    attempt: u8,
+    number: u32,
+    donor: Sixteen,
+    result: Sixteen,
+    face: Option<Face>,
+    expected: Pieces,
+}
+impl Pending {
+    fn later(&mut self, stage: Stage, ms: u64) {
+        if self.stage != stage {
+            self.attempt = 0
+        }
+        self.stage = stage;
+        self.due = Instant::now() + Duration::from_millis(ms)
+    }
+    fn dress(&self, lead: &Lead, ptr: usize, label: &str) -> bool {
+        if self.choice.ped != local_player() || self.choice.session != SESSION.load(Relaxed) {
+            return false;
+        }
+        begin(ptr);
+        let ok = lead.dress_player(ptr, label);
+        end();
+        ok
+    }
+    fn step(&mut self, lead: &Lead) -> Result<(), &'static str> {
+        let ch = self.choice;
+        let original = lead.look.load(Relaxed);
+        let full = ch.body == ch.face;
+        match self.stage {
+            Stage::Start => {
+                if original < 0x10000 {
+                    return Err("no source");
+                }
+                ask_files(self.number, original);
+                self.later(Stage::Source, 180);
+            }
+            Stage::Source => {
+                let parts = look_pieces(original as u64).ok_or("source parts")?;
+                let worn = equipped(ch.ped).unwrap_or_default();
+                let actual = face_of(&parts, &worn);
+                self.face = actual.or_else(|| known(&parts));
+                if full || self.face.is_none() {
+                    if self.attempt == 0 || self.attempt == 5 {
+                        self.dress(lead, original, "BodyMix2.4 full look");
+                    }
+                    if self.attempt > 0
+                        && actual.is_some()
+                        && (!full || verify(&parts, actual.unwrap(), &worn))
+                    {
+                        say(format_args!(
+                            "BodyMix2.4: source confirmed head={:08x} eyes={:08x}",
+                            actual.unwrap()[0].0,
+                            actual.unwrap()[1].0
+                        ));
+                        if full {
+                            STATUS.store(7, Relaxed);
+                            self.stage = Stage::Done;
+                            return Ok(());
+                        }
+                    } else {
+                        if self.attempt >= 10 {
+                            return Err("source readback");
+                        }
+                        self.attempt += 1;
+                        self.later(Stage::Source, 175);
+                        return Ok(());
+                    }
+                }
+                let model = lookup(ch.body)
+                    .filter(|m| m.number != NO_MODEL && m.record >= 0x10000)
+                    .ok_or("donor")?;
+                let (preset, filed) = look_of(model.number, 0);
+                if filed == 0 || mem::u32(model.record + RECORD_WARDROBE) != Some(filed) {
+                    return Err("donor preset");
+                }
+                self.donor.0 = preset;
+                ask_files(self.number, self.donor.0.as_ptr() as usize);
+                self.later(Stage::Donor, 300)
+            }
+            Stage::Donor => {
+                let ptr = self.donor.0.as_ptr() as usize;
+                let body = look_pieces(ptr as u64).ok_or("donor parts")?;
+                if !(8..=128).contains(&body.len()) {
+                    return Err("incomplete donor");
+                }
+                let worn = equipped(ch.ped).unwrap_or_default();
+                let old = known(&body).or_else(|| face_of(&body, &worn));
+                if old.is_none() {
+                    if self.attempt >= 10 {
+                        return Err("donor head or eyes");
+                    }
+                    if self.attempt == 0 || self.attempt == 5 {
+                        self.dress(lead, ptr, "BodyMix2.4 donor fitting");
+                    }
+                    self.attempt += 1;
+                    self.later(Stage::Donor, 175);
+                    return Ok(());
+                }
+                let old = old.unwrap();
+                let face = self.face.ok_or("face")?;
+                let parts = swap_parts(&body, old, face).ok_or("duplicate slots")?;
+                let filed = u32::from_le_bytes(self.donor.0[4..8].try_into().unwrap());
+                self.result.0 = SCRATCH
+                    .compose_custom(&parts, filed ^ 0x00240000)
+                    .ok_or("compose")?;
+                let result = self.result.0.as_ptr() as usize;
+                let check = look_pieces(result as u64).ok_or("composition readback")?;
+                if parts.len() != check.len() || !parts.iter().all(|p| check.contains(p)) {
+                    return Err("composition mismatch");
+                }
+                say(format_args!("BodyMix2.4: mixed donor head={:08x} eyes={:08x} -> head={:08x} eyes={:08x}, {} other parts",old[0].0,old[1].0,face[0].0,face[1].0,parts.len()-2));
+                self.expected = parts;
+                ask_files(self.number, result);
+                self.later(Stage::Apply, 200)
+            }
+            Stage::Apply => {
+                if self.dress(
+                    lead,
+                    self.result.0.as_ptr() as usize,
+                    "BodyMix2.4 mixed look",
+                ) {
+                    STATUS.store(2, Relaxed);
+                    self.later(Stage::Confirm, 350)
+                } else if self.attempt < 3 {
+                    self.attempt += 1;
+                    self.later(Stage::Apply, 200)
+                } else {
+                    return Err("dress refused");
+                }
+            }
+            Stage::Confirm => {
+                let worn = equipped(ch.ped).unwrap_or_default();
+                let face = self.face.ok_or("face")?;
+                if verify(&self.expected, face, &worn) {
+                    STATUS.store(6, Relaxed);
+                    self.stage = Stage::Done;
+                    say(format_args!(
+                        "BodyMix2.4: worn head, eyes and all {} donor items confirmed",
+                        self.expected.len() - 2
+                    ));
+                } else if self.attempt < 5 {
+                    self.attempt += 1;
+                    self.later(Stage::Confirm, 200)
+                } else {
+                    say(format_args!(
+                        "BodyMix2.4: unconfirmed, {} of {} items match",
+                        self.expected
+                            .iter()
+                            .filter(|p| worn.iter().any(|q| q.0 == p.0))
+                            .count(),
+                        self.expected.len()
+                    ));
+                    if face_of(&self.expected, &worn) != Some(face) {
+                        return Err("worn head mismatch");
+                    }
+                    STATUS.store(4, Relaxed);
+                    self.stage = Stage::Done
+                }
+            }
+            Stage::Done => {}
+        }
+        Ok(())
+    }
+}
+
+fn needs_update(previous: Option<Choice>, choice: Choice, active: bool) -> bool {
+    choice.body != choice.face
+        || !active
+        || previous.is_some_and(|p| {
+            p.ped == choice.ped
+                && p.session == choice.session
+                && (p.body != choice.body || p.face != choice.face || p.outfit != choice.outfit)
+        })
+}
 pub(super) fn tick(lead: &Lead) {
     let Ok(mut slot) = SLOT.try_lock() else {
         return;
@@ -182,8 +352,23 @@ pub(super) fn tick(lead: &Lead) {
     let Some(record) = mem::u64(ped as usize + 0x20).map(|r| r as usize) else {
         return;
     };
-    if record == 0 || (record != lead.record.load(Relaxed) && record != lead.body_record()) {
+    if record == 0 {
         return;
+    }
+    let number = if record == lead.record.load(Relaxed) {
+        lead.number.load(Relaxed) as u32
+    } else if record == lead.body_record() {
+        lead.body_number() as u32
+    } else if let Some(n) = retained(ped, record) {
+        n
+    } else {
+        return;
+    };
+    if number == NO_MODEL {
+        return;
+    }
+    if let Ok(mut last) = PLAYER.lock() {
+        *last = Some((ped, record, number))
     }
     let face = settings::character(0);
     let donor = settings::donor(0);
@@ -200,109 +385,44 @@ pub(super) fn tick(lead: &Lead) {
         body: key,
         outfit: settings::look(0),
     };
-    let now = Instant::now();
-    if slot.as_ref().map(|p| p.choice) != Some(choice) {
-        let changed = slot
-            .as_ref()
-            .is_some_and(|p| p.choice.ped == ped && p.choice.body != key);
-        if slot
-            .as_ref()
-            .is_some_and(|p| p.choice.session != choice.session)
-        {
-            SCRATCH.skin_stale.store(true, Relaxed)
-        }
-        let mixed = key != face.key;
+    let prev = slot.as_ref().map(|p| p.choice);
+    if prev != Some(choice) {
+        let active = record == lead.other_record.load(Relaxed);
+        let run = needs_update(prev, choice, active);
         *slot = Some(Pending {
             choice,
-            due: now + Duration::from_millis(350),
-            tries: 0,
-            done: !mixed && !changed,
+            number,
+            due: Instant::now() + Duration::from_millis(350),
+            stage: if run { Stage::Start } else { Stage::Done },
+            attempt: 0,
             donor: Sixteen([0; 16]),
             result: Sixteen([0; 16]),
-            prepared: false,
+            face: None,
+            expected: vec![],
         });
-        let active = record == lead.other_record.load(Relaxed);
-        STATUS.store(
-            if mixed || changed {
-                1
-            } else if active {
-                5
-            } else {
-                0
-            },
-            Relaxed,
-        );
-        say(format_args!("BodyMix2.3: selected={} face={} player={ped:#x} record={record:#x} face_model_active={active}",
-            donor.map_or(if key==LUCIA_KEY{"lucia"}else{face.id},|d|d.id),face.id));
+        STATUS.store(if run { 1 } else { 5 }, Relaxed);
+        say(format_args!("BodyMix2.4: face={} body={} active_model={} face_model_active={active} live_change={run}",
+            face.id,donor.map_or(if key==LUCIA_KEY{"lucia"}else{face.id},|c|c.id),number));
         return;
     }
     let Some(p) = slot.as_mut() else { return };
-    if p.done || now < p.due {
+    if p.stage == Stage::Done || Instant::now() < p.due {
         return;
     }
-    p.done = true;
-    if key == face.key {
-        lead.put_on();
-        STATUS.store(
-            if record == lead.other_record.load(Relaxed) {
-                5
-            } else {
-                0
-            },
-            Relaxed,
-        );
-        return;
-    }
-    let Some(model) = lookup(key).filter(|m| m.number != NO_MODEL && m.record >= 0x10000) else {
-        STATUS.store(4, Relaxed);
-        say(format_args!("BodyMix2.3: donor unavailable"));
-        return;
-    };
-    if p.tries == 0 {
-        let (preset, filed) = look_of(model.number, 0);
-        if filed == 0 || Some(filed) != mem::u32(model.record + RECORD_WARDROBE) {
-            STATUS.store(4, Relaxed);
-            say(format_args!("BodyMix2.3: invalid donor preset"));
-            return;
-        }
-        p.donor.0 = preset;
-        let number = if record == lead.record.load(Relaxed) {
-            lead.number.load(Relaxed)
+    if let Err(reason) = p.step(lead) {
+        p.stage = Stage::Done;
+        if choice.body != choice.face {
+            let ok = p.dress(lead, lead.look.load(Relaxed), "BodyMix2.4 restore source");
+            STATUS.store(if ok { 3 } else { 4 }, Relaxed);
+            say(format_args!(
+                "BodyMix2.4: mix skipped: {reason}, restore requested={ok}"
+            ));
         } else {
-            lead.body_number()
-        };
-        ask_files(number as u32, p.donor.0.as_ptr() as usize);
-        p.tries = 1;
-        p.done = false;
-        p.due = now + Duration::from_millis(300);
-        return;
-    }
-    if !p.prepared {
-        if let Err(e) = prepare(p, lead, &model) {
-            STATUS.store(3, Relaxed);
-            say(format_args!("BodyMix2.3: preview skipped: {e}"));
-            return;
+            STATUS.store(4, Relaxed);
+            say(format_args!(
+                "BodyMix2.4: full look not confirmed: {reason}"
+            ));
         }
-        p.prepared = true;
-        p.done = false;
-        p.due = now + Duration::from_millis(150);
-        return;
-    }
-    if SESSION.load(Relaxed) != choice.session || local_player() != ped {
-        return;
-    }
-    let ptr = p.result.0.as_ptr() as usize;
-    REQUEST.store(ptr as u64, Relaxed);
-    let taken = lead.dress_player(ptr, "BodyMix2.3 preview");
-    REQUEST.store(0, Relaxed);
-    if taken {
-        STATUS.store(if record == model.record { 6 } else { 2 }, Relaxed);
-    } else if p.tries < 4 {
-        p.tries += 1;
-        p.done = false;
-        p.due = now + Duration::from_millis(300);
-    } else {
-        STATUS.store(4, Relaxed)
     }
 }
 
@@ -310,28 +430,42 @@ pub(super) fn tick(lead: &Lead) {
 mod tests {
     use super::*;
     #[test]
-    fn lucia_to_mandy_preserves_garments() {
-        let body = vec![
-            (0x144e6ee3, HEAD.1),
-            (0x9b098d4e, EYES.1),
-            (0x18cd978d, HEAD.1),
-            (0xdaf6ac13, HEAD.1),
-        ];
-        let old = [probe(&body, HEAD).unwrap(), probe(&body, EYES).unwrap()];
-        let result = swap_parts(&body, old, [HEAD, EYES]).unwrap();
-        assert_eq!(&result[..2], &[HEAD, EYES]);
-        assert_eq!(&result[2..], &body[2..]);
-        let mut bad = body.clone();
-        bad.push(HEAD);
-        assert_eq!(probe(&bad, HEAD), None);
+    fn full_or_mixed_switches_without_reload() {
+        let start = Choice {
+            session: 1,
+            ped: 10,
+            record: 20,
+            face: 1,
+            body: 1,
+            outfit: 3,
+        };
+        assert!(!needs_update(None, start, true));
+        let full = Choice {
+            body: 2,
+            face: 2,
+            ..start
+        };
+        assert!(needs_update(Some(start), full, false));
+        assert!(needs_update(Some(full), start, true));
+        assert!(needs_update(Some(start), Choice { body: 2, ..start }, true));
     }
     #[test]
-    fn only_unambiguous_displacement() {
-        let a = [(1, 1), (2, 1), (3, 1)];
-        assert_eq!(displaced(&a, &[HEAD, a[1], a[2]], HEAD), Some(a[0]));
-        assert_eq!(displaced(&a, &[HEAD, a[1]], HEAD), None);
-        assert_eq!(displaced(&a, &[HEAD, a[1], (5, 1)], HEAD), None);
-        assert_eq!(displaced(&a, &a, HEAD), None);
+    fn reject_ambiguous_or_stale_readback() {
+        let parts = [HEAD, EYES, (12, 4)];
+        let worn = [(HEAD.0, HEAD_CAT), (EYES.0, EYE_CAT), (12, 33)];
+        assert!(verify(&parts, [HEAD, EYES], &worn));
+        assert!(!verify(&parts, [HEAD, EYES], &worn[..2]));
+        assert!(face_of(&parts, &[worn[0], worn[1], worn[0]]).is_none());
+        assert!(face_of(&parts, &[(22, HEAD_CAT), worn[1]]).is_none());
+    }
+    #[test]
+    fn retained_only_for_same_player_and_model() {
+        *PLAYER.lock().unwrap() = Some((10, 30, 55));
+        assert_eq!(retained(10, 30), Some(55));
+        assert_eq!(retained(11, 30), None);
+        assert_eq!(retained(10, 31), None);
+        reset();
+        assert_eq!(retained(10, 30), None);
     }
     #[test]
     fn preserve_donor_except_head_and_eyes() {

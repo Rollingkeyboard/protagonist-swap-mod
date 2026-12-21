@@ -148,7 +148,7 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
         GetCurrentProcessId()
     ));
 
-    log("BodyMix 2.3: checking executable game mapping");
+    log("BodyMix 2.4: checking executable game mapping");
     // The game's image: looked for every 0.25 s for up to five minutes (the runtime maps it
     // some time after the start).
     let mut game = 0usize;
