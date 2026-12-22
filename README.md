@@ -1,3 +1,34 @@
+# BodyMix 2.6.1 for Darner
+
+BodyMix is an experimental Windows fork of [Protagonist Swap Mod](https://github.com/Sweet-Victory/protagonist-swap-mod). Play as Mandy in Lucia’s slot, keep Mandy’s build, use Lucia’s moves and choose a voice separately. Version 2.6.1 adds optional Kerosene setup and rollback tools. The BodyMix DLL code is unchanged from 2.6.
+
+**[Open the BodyMix 2.6.1 build and installation guide](https://github.com/Rollingkeyboard/protagonist-swap-mod/tree/bodymix-2.6#build-and-install-on-windows)** · [Kerosene setup](https://github.com/Rollingkeyboard/protagonist-swap-mod/tree/bodymix-2.6#using-kerosene-alongside-bodymix) · [Voice packs](https://github.com/Rollingkeyboard/protagonist-swap-mod/tree/bodymix-2.6#voice-packs)
+
+## Choose a branch
+
+| Branch | What you get |
+| --- | --- |
+| [bodymix-2.6](https://github.com/Rollingkeyboard/protagonist-swap-mod/tree/bodymix-2.6) | **BodyMix 2.6.1** for Darner. Mandy’s Live Wardrobe, independent voice selection and Kerosene 0.14.2-alpha setup. |
+| [bodymix](https://github.com/Rollingkeyboard/protagonist-swap-mod/tree/bodymix) | **BodyMix Test 2.5** for experimenting with faces, bodies, outfit transfer and hairstyles across Mandy, Vicki, Bae-Luxe and Roxy. |
+| [main](https://github.com/Rollingkeyboard/protagonist-swap-mod/tree/main) | Original Alpha 2.3 snapshot, screenshots and historical instructions. |
+
+Build the branch you intend to play. The Alpha 2.3 binaries on `main` do not contain BodyMix.
+
+## Get BodyMix 2.6.1
+
+```powershell
+git clone --branch bodymix-2.6 --single-branch https://github.com/Rollingkeyboard/protagonist-swap-mod.git BodyMix26
+Set-Location BodyMix26\source
+cargo build --release --locked
+```
+
+Use a separate save slot. Follow the [Darner installation instructions](https://github.com/Rollingkeyboard/protagonist-swap-mod/tree/bodymix-2.6#build-and-install-on-windows) for the DLL name, mods folder and menu keys. Voice packs are separate.
+
+## Original Alpha 2.3 documentation
+
+<details>
+<summary>Expand the historical README for this branch, including screenshots and credits</summary>
+
 # Protagonist Swap Mod — Alpha 2.3
 
 Play the game with **any story character in place of Lucia or Jason**: their own face, body, hair and outfits, with the protagonist's moves, phone, missions and cutscenes unchanged.
@@ -228,3 +259,5 @@ The mod is GPL-3.0-or-later (see `LICENSE`). The complete source is in `source\`
 
 - The hook mechanism is ported from Darner (`callhook`, by TrustNo1 and Darner's contributors).
 - Everything else is this mod's own code, carried over from The Vicky Mod.
+
+</details>
