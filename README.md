@@ -1,3 +1,18 @@
+# BodyMix Test 2.5
+
+This experimental branch builds on [Protagonist Swap Alpha 2.3](https://github.com/Sweet-Victory/protagonist-swap-mod). For the latest Darner setup, Mandy voice selection and Kerosene coexistence, go to [BodyMix 2.6.1](https://github.com/Rollingkeyboard/protagonist-swap-mod/tree/bodymix-2.6).
+
+## Try four-character mixing
+
+1. Build from `source` with `cargo build --release --locked`. The bundled upstream DLLs predate these changes.
+2. Use a separate save. Choose Mandy, Vicki, Bae-Luxe or Roxy, set **Body** to **Theirs** and enable **Live Wardrobe**.
+3. Let the character finish loading before opening a shop. **Keep Outfit** carries recognized items across switches. Choose **Barber** for game-controlled hair or **Default** to restore a learned hairstyle.
+
+Outfit and hair options last for the current session. A named alternate body is an experimental preview. See [BodyMix 2.5 notes](BODYMIX.md) for limitations and testing.
+
+<details>
+<summary>Original Alpha 2.3 instructions, screenshots and credits</summary>
+
 # Protagonist Swap Mod — Alpha 2.3
 
 Play the game with **any story character in place of Lucia or Jason**: their own face, body, hair and outfits, with the protagonist's moves, phone, missions and cutscenes unchanged.
@@ -228,3 +243,5 @@ The mod is GPL-3.0-or-later (see `LICENSE`). The complete source is in `source\`
 
 - The hook mechanism is ported from Darner (`callhook`, by TrustNo1 and Darner's contributors).
 - Everything else is this mod's own code, carried over from The Vicky Mod.
+
+</details>
