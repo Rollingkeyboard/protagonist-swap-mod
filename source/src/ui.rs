@@ -273,8 +273,8 @@ fn item_text(item: Item) -> (&'static str, String) {
             let look = if n == 0 { settings::look(lead) } else { settings::look(lead).min(n - 1) };
             ("Outfit", if n == 0 { look.to_string() } else if look >= own { "Base skin".into() } else { format!("{look} of {}", n - 1) })
         }
-        Item::Wardrobe(lead) if settings::body_theirs(lead) => ("Wardrobe", "Not used".into()),
-        Item::Wardrobe(lead) => ("Wardrobe", on_off(settings::wardrobe(lead) != Wardrobe::Off)),
+        Item::Wardrobe(lead) if settings::body_theirs(lead) && !settings::mandy_live(lead) => ("Wardrobe", "Not used".into()),
+        Item::Wardrobe(lead) => (if settings::mandy_live(lead) {"Live Wardrobe"} else {"Wardrobe"}, on_off(settings::wardrobe(lead) != Wardrobe::Off)),
         Item::Moves(lead) => (
             "Moves",
             match settings::moves(lead) {
@@ -300,7 +300,7 @@ fn item_help(item: Item) -> String {
             n => format!("One of {}'s own {n} outfits", short_name(lead)),
         },
         Item::Wardrobe(lead) => {
-            if settings::body_theirs(lead) {
+            if settings::body_theirs(lead) && !settings::mandy_live(lead) {
                 "Not used while Own body is on (last row)".into()
             } else if settings::wardrobe(lead) == Wardrobe::Off {
                 format!("{} stays in the outfit above", short_name(lead))
@@ -320,7 +320,7 @@ fn item_help(item: Item) -> String {
                 "The game's own one stays as they are".into()
             }
         }
-        Item::OwnBody => "Characters use their own skeleton: no wardrobe, partner scenes may break; after a load".into(),
+        Item::OwnBody => "Own skeleton after loading. Mandy supports Live Wardrobe. Partner scenes may break.".into(),
         Item::Mod => if settings::restore() { "Lucia and Jason are as the game has them" } else { "On" }.into(),
         Item::Voice => voice_help(settings::voice(), settings::restore(), settings::character(0).id).into(),
         Item::MenuKey => {
@@ -371,8 +371,8 @@ fn change(item: Item, step: i32) {
             settings::set_look(lead, look);
             crate::log(&format!("menu: {}'s look {look}", lead_name(lead)));
         }
-        // It does nothing on a character's own body: the setting stays as it was.
-        Item::Wardrobe(lead) if settings::body_theirs(lead) => {}
+        // Keep the setting unchanged for unsupported own-body characters.
+        Item::Wardrobe(lead) if settings::body_theirs(lead) && !settings::mandy_live(lead) => {}
         Item::Wardrobe(lead) => {
             // Lucia's ON is what was AUTO: the wardrobe's things go on, an outfit the game makes
             // for Lucia herself does not.

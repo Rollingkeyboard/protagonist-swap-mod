@@ -320,6 +320,11 @@ pub fn body_theirs(lead: usize) -> bool {
     let key = character(lead).key;
     own_body() && key != 0 && !LEAD_KEYS.contains(&key)
 }
+
+/// Only Mandy replacing Lucia has a validated set of own-body components.
+pub fn mandy_live(index: usize) -> bool {
+    index == 0 && body_theirs(0) && character(0).id == "mandy"
+}
 /// Both leads start as themselves; a character is chosen in the menu.
 static CHARACTER: [AtomicUsize; LEADS] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 static LOOK: [AtomicUsize; LEADS] = [AtomicUsize::new(0), AtomicUsize::new(0)];
@@ -434,7 +439,7 @@ const HEAD: &str = "\
 ; lucia_moves, jason_moves: whose fighting moves the lead gets: own (the lead's), other (the other lead's) or theirs (the character's own); shows after a load.
 ; menu_key: the key that opens and closes the menu (also set in the menu itself): F1 to F12, A to Z, 0 to 9, Numpad0 to Numpad9, Insert, Delete, Home, End, PageUp, PageDown, Pause, ScrollLock, Tab, or a Windows virtual-key code like 0x2D. F5 by default.
 ; game_dir: the folder of your game (the one with game_scarlett_master.exe), only needed if the menu shows no pictures of the characters; read when the menu is first opened.
-; characters_own_body: off, or on (VERY EXPERIMENTAL: Lucia and Jason are built from the character's own model; the wardrobe and swap places are not used, and scenes with the partner may break; shows after a load).
+; characters_own_body: off, or on (VERY EXPERIMENTAL: Lucia and Jason are built from the character's own model; only Mandy supports the wardrobe, swap places is not used, and scenes with the partner may break; shows after a load).
 ; lucia_recent, jason_recent: the characters last picked, kept by the mod for the picker.
 ; lucia_was_swapped, jason_was_swapped: kept by the mod (yes once that lead has played as someone else: only then is their own look given back).
 ; instant_wardrobe: on (default), store, reset or off: what the mod does right after a switch in the menu so the wardrobe, shops and body armour work without a save and load (a word it does not know counts as off).

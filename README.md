@@ -89,7 +89,7 @@ Good to know:
 
 ## Their own body
 
-Set **Body** to the character's own in F5, then **save and load**, and they play on their own skeleton: their own height and proportions. The game still treats them as Lucia or Jason. With their own body, dress them from the **Outfit** row in F5; the game's wardrobe is not used.
+Set **Body** to the character's own in F5, then **save and load**, and they play on their own skeleton: their own height and proportions. The game still treats them as Lucia or Jason. With their own body, use **Outfit** in F5. When Mandy replaces Lucia, **Live Wardrobe** also accepts complete Mandy outfits from the wardrobe and fitting room. If the game supplies an incomplete body or includes Lucia's body parts, the selected preset stays on. Turn Live Wardrobe off to keep the preset. Other characters still use Outfit only.
 
 ## Moves
 
