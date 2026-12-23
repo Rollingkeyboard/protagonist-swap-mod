@@ -65,6 +65,7 @@ impl HookStats {
 pub static H1: HookStats = HookStats::new();
 pub static H2: HookStats = HookStats::new();
 pub static NESTED: AtomicU64 = AtomicU64::new(0);
+pub static VICKI_FX_WRITES: AtomicU64 = AtomicU64::new(0);
 pub static SPLICES: AtomicU64 = AtomicU64::new(0);
 pub static SPLICE_BYTES: AtomicU64 = AtomicU64::new(0);
 pub static DRYRUNS: AtomicU64 = AtomicU64::new(0);
@@ -225,7 +226,8 @@ pub fn summary_lines(t: u64) -> Vec<String> {
 
 pub fn total_line(t: u64, distinct_lines: u64) -> String {
     format!(
-        "TOTAL t={t}s splices={} cut_splices={} lines={distinct_lines} bytes={} missed={} dryrun={} decoder vicki={} lucia={} ambiguous={} logdrop={} (calls H1={} H2={} H4={})",
+        "TOTAL t={t}s vicki_fx_writes={} splices={} cut_splices={} lines={distinct_lines} bytes={} missed={} dryrun={} decoder vicki={} lucia={} ambiguous={} logdrop={} (calls H1={} H2={} H4={})",
+        l(&VICKI_FX_WRITES),
         l(&SPLICES),
         l(&CUT_SPLICES),
         l(&SPLICE_BYTES),

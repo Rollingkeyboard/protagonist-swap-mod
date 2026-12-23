@@ -1,3 +1,13 @@
+# BodyMix for Protagonist Swap 3.0
+
+This branch combines Darner compatibility, independent voice routing and experimental Own Body with Live Wardrobe for Mandy and Vicki. Reload your save after switching skeletons. In-game accessory and haircut compatibility still needs testing.
+
+Choose Auto to follow the selected character or override the voice in the menu. The optional files mandy-voice.pack and vicki-fx.pack sit beside the plugin. Vicki dialogue can be embedded or supplied as vicki-voice.pack. Missing replacements keep the original audio. This source branch includes no new voice assets or model weights.
+
+For the ignored startup check, set VV_PACK and VV_ARCHIVE to the matching pack and original archive. Dialogue uses story000.rpf and Vicki action sounds use audio.rpf.
+
+## Upstream documentation
+
 # Protagonist Swap Mod — 3.0
 
 Play the game with **any story character in place of Lucia or Jason**: their own face, body, hair and outfits, with the protagonist's moves, phone, missions and cutscenes unchanged.
@@ -40,9 +50,13 @@ The list is in groups:
 
 Each character comes with their own outfits, from 9 for Mandy to 45 for Cal and Raul.
 
-## Vicki's voice
+## Voice selection
 
-While Lucia plays as Vicki, Lucia's lines are spoken in **Vicki's voice**, in gameplay and in the cutscenes (211 scenes). It is built into the mod file, which is why the file is about 800 MB. Turn it on or off with **Vicki voice** in Lucia's card in F5. Lucia's grunts and breaths are not in Vicki's voice yet.
+While Lucia plays as Vicki, Lucia's lines are spoken in **Vicki's voice**, in gameplay and in the cutscenes (211 scenes). It is built into the mod file, which is why the file is about 800 MB. Choose **Voice** in Lucia's card in F5. Lucia's grunts and breaths are not in Vicki's voice yet.
+
+**Auto** follows Vicki or Mandy when either replaces Lucia. **Lucia** keeps original dialogue. **Vicki** and **Mandy** select a voice independently of the model. Missing packs and lines without replacements keep the original dialogue. Changes apply to new reads, so cached dialogue may require a reload.
+
+Mandy requires a compatible external `mandy-voice.pack` beside the DLL. No Mandy audio is included. Restart after installing or replacing a pack. Existing INI files default to Auto and the legacy `vicki_voice` switch still controls whether replacements are enabled.
 
 The voice is for personal use only: do not extract it, share it on its own, or use it to train other voices.
 
@@ -89,7 +103,7 @@ Good to know:
 
 ## Their own body
 
-Set **Body** to the character's own in F5, then **save and load**, and they play on their own skeleton: their own height and proportions. The game still treats them as Lucia or Jason. With their own body, dress them from the **Outfit** row in F5; the game's wardrobe is not used.
+Set **Body** to the character's own in F5, then **save and load**, and they play on their own skeleton: their own height and proportions. The game still treats them as Lucia or Jason. With their own body, use **Outfit** in F5. When Mandy replaces Lucia, **Live Wardrobe** also accepts complete Mandy outfits from the wardrobe and fitting room. If the game supplies an incomplete body or includes Lucia's body parts, the selected preset stays on. Turn Live Wardrobe off to keep the preset. Other characters still use Outfit only.
 
 ## Moves
 
@@ -106,7 +120,7 @@ Lucia and Jason each have a card. Up/Down choose a row, Left/Right change it, F5
 - **Lucia plays as** / **Jason plays as**: the character, or Herself / Himself. **Enter** (or A) opens the grid of everyone, with the game's own portraits for the main characters and initials for the rest.
 - **Outfit**: that character's own outfit, from 0. Vicki has one more after her last, **Base skin**.
 - **Wardrobe**: **On**, clothes from the game's wardrobe and shops go on the character; **Off**, the character stays in the outfit above.
-- **Vicki voice** (Lucia's card, when she plays as Vicki): On or Off.
+- **Voice** (Lucia's card): Auto, Lucia, Vicki or Mandy.
 - **Body**, **Moves**, **Swap places**, **Mod** and **Menu key**.
 
 Your choices are kept in `protagonist-swap.ini` next to the mod file.

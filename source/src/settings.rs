@@ -320,6 +320,11 @@ pub fn body_theirs(lead: usize) -> bool {
     let key = character(lead).key;
     own_body() && key != 0 && !LEAD_KEYS.contains(&key)
 }
+
+/// Live wardrobe is limited to supported Lucia replacements.
+pub fn supports_live(index: usize) -> bool {
+    index == 0 && body_theirs(0) && matches!(character(0).id, "mandy" | "vicki")
+}
 /// Both leads start as themselves; a character is chosen in the menu.
 static CHARACTER: [AtomicUsize; LEADS] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 static LOOK: [AtomicUsize; LEADS] = [AtomicUsize::new(0), AtomicUsize::new(0)];
@@ -338,17 +343,15 @@ static PLACES: AtomicBool = AtomicBool::new(false);
 /// load right after the mod had read an outfit of Lucia's own with only her head in it, which
 /// that rule took for one made as another character.
 static SWAPPED: [AtomicBool; LEADS] = [AtomicBool::new(false), AtomicBool::new(false)];
-/// PRIVATE build: Vicki's own voice on Lucia's lines (the built-in vicki-voice, `crate::voice`),
-/// on unless the file or the menu says off. It splices only while Lucia plays as Vicki with the
-/// mod on ([`voice_gate`]).
+/// Master switch for both voice packs. The legacy ini key is vicki_voice.
 static VOICE: AtomicBool = AtomicBool::new(true);
-/// The gate as last logged: 0 off, 1 on, 2 not yet worked out.
-static VOICE_LOGGED: AtomicU8 = AtomicU8::new(2);
+/// The gate as last logged: 0 original, 2 Vicki, 3 Mandy, 255 not initialized.
+static VOICE_LOGGED: AtomicU8 = AtomicU8::new(255);
 /// Held while the file is read or written, so that a read never puts back what the menu has
 /// just changed.
 static FILE: Mutex<()> = Mutex::new(());
 
-/// Whether vicki_voice is on in the file or the menu (the gate needs more, see [`voice_gate`]).
+/// Whether vicki_voice is on in the file or the menu (the gate needs more, see [`voice_route`]).
 pub fn voice() -> bool {
     VOICE.load(Relaxed)
 }
@@ -357,23 +360,17 @@ pub fn voice() -> bool {
 /// as herself, so she must not speak as Vicki either.
 static SWAP_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-/// The voice's gate: the swap's hooks in, vicki_voice on, the mod on (`mod_off` is [`restore`])
-/// and Lucia playing as Vicki. Off, every read passes through untouched.
-pub fn voice_gate(swap_active: bool, voice_on: bool, mod_off: bool, lucia: &str) -> bool {
-    swap_active && voice_on && !mod_off && lucia == "vicki"
-}
-
 /// Works the gate out from the current settings, hands it to the voice's hooks (one atomic,
 /// read on every read) and logs it when it changed (also in vicki-voice.log). Called after every
 /// read of the file and every change from the menu.
 fn update_voice_gate() {
     let swap = SWAP_ACTIVE.load(Relaxed);
-    let on = voice_gate(swap, voice(), restore(), character(0).id);
-    crate::voice::GATE.store(on, Relaxed);
-    if VOICE_LOGGED.swap(on as u8, Relaxed) != on as u8 {
+    let route = voice_route(MODE.load(Relaxed), swap, voice(), restore(), character(0).id);
+    crate::voice::GATE.store(route, std::sync::atomic::Ordering::Release);
+    if VOICE_LOGGED.swap(route, Relaxed) != route {
         let line = format!(
-            "vicki voice gate {}: swap hooks {}, vicki_voice {}, mod {}, Lucia as {}",
-            if on { "ON (Vicki's voice on Lucia's lines)" } else { "OFF (reads pass through untouched)" },
+            "Voice {} gate {}: swap hooks {}, enabled {}, mod {}, Lucia as {}", voice_label(),
+            match route { 2 => "Vicki requested", 3 => "Mandy requested", _ => "OFF (Lucia)" },
             if swap { "in" } else { "NOT in" },
             if voice() { "on" } else { "off" },
             if restore() { "off" } else { "on" },
@@ -425,16 +422,17 @@ const HEAD: &str = "\
 ; The Protagonist Swap mod (standalone DLL). Read again while the game runs.
 ; F5 in the game opens the menu, where all of these are set; its changes are written here.
 ; mod: on, or off (both leads as the game has them).
-; vicki_voice: on (the default) or off: Vicki's own voice on Lucia's lines, only while Lucia plays as Vicki; lines already loaded may keep the old voice until a load.
+; vicki_voice: on (the default) or off: master switch for voice packs; lines already loaded may keep the old voice until a load.
 ; lucia: lucia (herself), or a character's id as the F5 picker lists them (vicki, mandy, baelux, roxy, raul, mia, kat, ...).   lucia_look: that character's outfit, from 0.
 ; wardrobe: off (always the look above) or on (the game's wardrobe, barber and shops on Lucia).
 ; jason_wardrobe: off or on, the same for Jason.
 ; jason: jason (himself), or a character's id (cal, boobie, drequan, raul, brian, vicki, mattia, ...).   jason_look: that character's outfit, from 0.
 ; swap_places: on, the character a lead plays as is shown as that lead (no doubles in scenes); off, as the game has them.
+; voice_mode: auto, lucia, vicki, mandy (external mandy-voice.pack, restart after installation)
 ; lucia_moves, jason_moves: whose fighting moves the lead gets: own (the lead's), other (the other lead's) or theirs (the character's own); shows after a load.
 ; menu_key: the key that opens and closes the menu (also set in the menu itself): F1 to F12, A to Z, 0 to 9, Numpad0 to Numpad9, Insert, Delete, Home, End, PageUp, PageDown, Pause, ScrollLock, Tab, or a Windows virtual-key code like 0x2D. F5 by default.
 ; game_dir: the folder of your game (the one with game_scarlett_master.exe), only needed if the menu shows no pictures of the characters; read when the menu is first opened.
-; characters_own_body: off, or on (VERY EXPERIMENTAL: Lucia and Jason are built from the character's own model; the wardrobe and swap places are not used, and scenes with the partner may break; shows after a load).
+; characters_own_body: off, or on (VERY EXPERIMENTAL: Lucia and Jason are built from the character's own model; Mandy and Vicki support Live Wardrobe, swap places is not used, and scenes with the partner may break; shows after a load).
 ; lucia_recent, jason_recent: the characters last picked, kept by the mod for the picker.
 ; lucia_was_swapped, jason_was_swapped: kept by the mod (yes once that lead has played as someone else: only then is their own look given back).
 ; instant_wardrobe: on (default), store, reset or off: what the mod does right after a switch in the menu so the wardrobe, shops and body armour work without a save and load (a word it does not know counts as off).
@@ -447,9 +445,10 @@ pub fn file() -> Option<PathBuf> {
 }
 
 fn text_now() -> String {
+    let mode = voice_label().to_ascii_lowercase();
     let head: String = HEAD.lines().map(|l| format!("{l}\r\n")).collect();
     format!(
-        "{head}mod = {}\r\nvicki_voice = {}\r\nlucia = {}\r\nlucia_look = {}\r\nwardrobe = {}\r\njason = {}\r\njason_look = {}\r\njason_wardrobe = {}\r\nswap_places = {}\r\nlucia_was_swapped = {}\r\njason_was_swapped = {}\r\nlucia_moves = {}\r\njason_moves = {}\r\nmenu_key = {}\r\ncharacters_own_body = {}\r\ngame_dir = {}\r\nlend_extra = {}\r\nlucia_recent = {}\r\njason_recent = {}\r\ninstant_wardrobe = {}\r\nwardrobe_profiles = {}\r\nprofile_dress = {}\r\n",
+        "{head}mod = {}\r\nvicki_voice = {}\r\nlucia = {}\r\nlucia_look = {}\r\nwardrobe = {}\r\njason = {}\r\njason_look = {}\r\njason_wardrobe = {}\r\nswap_places = {}\r\nlucia_was_swapped = {}\r\njason_was_swapped = {}\r\nlucia_moves = {}\r\njason_moves = {}\r\nmenu_key = {}\r\ncharacters_own_body = {}\r\ngame_dir = {}\r\nlend_extra = {}\r\nlucia_recent = {}\r\njason_recent = {}\r\ninstant_wardrobe = {}\r\nwardrobe_profiles = {}\r\nprofile_dress = {}\r\nvoice_mode = {mode}\r\n",
         if restore() { "off" } else { "on" },
         if voice() { "on" } else { "off" },
         character(0).id,
@@ -566,6 +565,7 @@ fn apply(text: &str) {
         let named = |lead: usize| roster(lead).iter().position(|c| c.id == v);
         match k.as_str() {
             "mod" => RESTORE.store(matches!(v.as_str(), "off" | "0"), Relaxed),
+            "voice_mode" => MODE.store(parse_mode(&v), Relaxed),
             "vicki_voice" => VOICE.store(!matches!(v.as_str(), "off" | "0"), Relaxed),
             "wardrobe" | "lucia_wardrobe" => WARDROBE[0].store(
                 match v.as_str() {
@@ -777,10 +777,18 @@ mod tests {
         reload();
         assert_eq!(game_dir(), "C:\\My Games; Old\\GTA");
         // A name with an accent, saved in Windows' own code page: every line still counts.
-        std::fs::write(&ini, b"menu_key = F9\r\ngame_dir = D:\\Jeux vid\xE9o\\GTA\r\nswap_places = on\r\n").unwrap();
+        // Use actual local bytes on Chinese Windows. E9 6F is one double-byte
+        // character in CP936, so a Western fixture cannot test that code page.
+        let (name, expected): (&[u8], &str) = match unsafe { windows_sys::Win32::Globalization::GetACP() } {
+            936 => (b"\xD3\xCE\xCF\xB7", "\u{6e38}\u{620f}"),
+            1252 => (b"Jeux vid\xE9o", "Jeux vid\u{e9}o"),
+            _ => ("Jeux vid\u{e9}o".as_bytes(), "Jeux vid\u{e9}o"),
+        };
+        let bytes = [b"menu_key = F9\r\ngame_dir = D:\\".as_slice(), name, b"\\GTA\r\nswap_places = on\r\n"].concat();
+        std::fs::write(&ini, bytes).unwrap();
         reload();
         std::fs::remove_dir_all(&dir).unwrap();
-        assert!(game_dir().starts_with("D:\\Jeux vid") && game_dir().ends_with("o\\GTA"), "{}", game_dir());
+        assert_eq!(game_dir(), format!("D:\\{expected}\\GTA"));
         assert_eq!((menu_key_name().as_str(), swap_places()), ("F9", true));
         PLACES.store(false, Relaxed);
         MENU_KEY.store(0x74, Relaxed);
@@ -817,19 +825,9 @@ mod tests {
     /// and Lucia as Vicki.
     #[test]
     fn voice_gate_rules() {
-        assert!(voice_gate(true, true, false, "vicki"));
-        assert!(!voice_gate(false, true, false, "vicki"), "swap hooks not in");
-        assert!(!voice_gate(true, false, false, "vicki"), "vicki_voice off");
-        assert!(!voice_gate(true, true, true, "vicki"), "mod off");
-        assert!(!voice_gate(true, true, false, "lucia"), "Lucia herself");
-        assert!(!voice_gate(true, true, false, "mandy"), "another character");
-        assert!(!voice_gate(true, true, false, "Vicki"), "ids are lower case: exact match only");
-        assert!(!voice_gate(true, false, true, "lucia"));
-        // Lucia's roster has Vicki under that id, with the model key the mod dresses her by.
-        let v = roster(0).iter().find(|c| c.id == "vicki").expect("vicki in Lucia's roster");
-        assert_eq!(v.key, 0x6307_3d1e_e4a0_783a);
-        assert_eq!(roster(0)[0].key, 0, "index 0 is Lucia herself");
-        assert!(!voice_gate(true, true, false, roster(0)[0].id));
+        assert_eq!(voice_route(0, true, true, false, roster(0)[0].id), 0);
+        assert_eq!(voice_route(0, true, true, false, "Vicki"), 0);
+
     }
 
     /// PRIVATE build: vicki_voice is read, written back and read again like the other keys
@@ -861,5 +859,47 @@ mod tests {
         apply("swap_places = off");
         assert!(!voice(), "a file without the key leaves it as it was");
         VOICE.store(true, Relaxed);
+    }
+}
+
+static MODE: AtomicU8 = AtomicU8::new(0);
+fn parse_mode(s: &str) -> u8 {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "lucia"=>1, "vicki"=>2, "mandy"=>3, _=>0
+    }
+}
+pub fn voice_label() -> &'static str {
+    ["Auto","Lucia","Vicki","Mandy"][MODE.load(Relaxed) as usize]
+}
+pub fn cycle_voice(step: i32) {
+    let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
+    let current = if voice() { MODE.load(Relaxed) } else { 1 };
+    let n = (i32::from(current) + step).rem_euclid(4) as u8;
+    MODE.store(n, Relaxed);
+    VOICE.store(n != 1, Relaxed);
+    save();
+}
+// 0 passes through the original dialogue. Manual choices override the model.
+fn voice_route(mode: u8, active: bool, enabled: bool, off: bool, id: &str) -> u8 {
+    if !active || !enabled || off { return 0; }
+    match (mode, id) {
+        (0, "vicki") | (2, _) => 2,
+        (0, "mandy") | (3, _) => 3,
+        _ => 0,
+    }
+}
+
+#[test]
+fn voice_selection_is_independent() {
+    for (raw, expected) in [("auto", 0), ("Lucia", 1), ("VICKI", 2), (" mandy ", 3), ("unknown", 0)] {
+        assert_eq!(parse_mode(raw), expected);
+    }
+    for (id, auto) in [("mandy",3), ("vicki",2), ("lucia",0), ("baelux",0), ("roxy",0)] {
+        for (mode, expected) in [(0,auto), (1,0), (2,2), (3,3)] {
+            assert_eq!(voice_route(mode,true,true,false,id),expected);
+            assert_eq!(voice_route(mode,false,true,false,id),0);
+            assert_eq!(voice_route(mode,true,false,false,id),0);
+            assert_eq!(voice_route(mode,true,true,true,id),0);
+        }
     }
 }

@@ -253,7 +253,7 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
     let mut steady = 0;
     let mut installed = false;
     for _ in 0..1200 {
-        steady = if wears::code_ready(game) { steady + 1 } else { 0 };
+        steady = if executable_game(game) && wears::code_ready(game) { steady + 1 } else { 0 };
         if steady >= 12 {
             match wears::install(game) {
                 Ok(()) => {
@@ -313,6 +313,7 @@ unsafe fn find_game() -> Option<usize> {
             && is_game_header(process, base)
             // A copy of the file (Darner keeps one) has the same header: only the mapped image
             // has this build's code at the hooks' places.
+            && executable_game(base)
             && wears::code_ready(base)
         {
             return Some(base);
@@ -346,4 +347,50 @@ unsafe fn is_game_header(process: *mut c_void, base: usize) -> bool {
     u16_at(pe + 4) == GAME_MACHINE
         && u32_at(pe + 8) == GAME_TIMESTAMP
         && u32_at(pe + 24 + 56) == GAME_SIZE_OF_IMAGE
+}
+
+
+fn runnable(state: u32, protection: u32) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY,
+    };
+    state == MEM_COMMIT && protection & PAGE_GUARD == 0
+        && matches!(protection & 0xff, PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)
+}
+
+fn executable_game(base: usize) -> bool {
+    let Some(address) = base.checked_add(wears::APPLY_OUTFIT) else { return false };
+    // SAFETY: read metadata only. Never change permissions to qualify a candidate.
+    unsafe {
+        let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+        let size = std::mem::size_of_val(&info);
+        VirtualQuery(address as *const c_void, &mut info, size) == size
+            && runnable(info.State, info.Protect)
+    }
+}
+
+#[cfg(test)]
+mod mapping_tests {
+    use super::*;
+    use windows_sys::Win32::System::Memory::*;
+    #[test]
+    fn skip_data_views_and_inaccessible_pages() {
+        for mode in [PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, PAGE_NOACCESS,
+                     PAGE_EXECUTE_READ | PAGE_GUARD] {
+            assert!(!runnable(MEM_COMMIT, mode));
+        }
+        assert!(!runnable(MEM_RESERVE, PAGE_EXECUTE_READ));
+        for mode in [PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY] {
+            assert!(runnable(MEM_COMMIT, mode));
+        }
+    }
+
+    #[test]
+    fn windows_distinguishes_code_and_data() {
+        static DATA: u8 = 1;
+        let offset = wears::APPLY_OUTFIT;
+        assert!(!executable_game((&DATA as *const u8 as usize) - offset));
+        assert!(executable_game((runnable as *const () as usize) - offset));
+        assert!(!executable_game(usize::MAX));
+    }
 }

@@ -41,7 +41,7 @@ const LOCAL_PLAYER: usize = 0x0ab5_6e38;
 /// The make-the-player routine: `push rsi; push rdi; push rbx; sub rsp, 0x1c0`.
 const CREATE_PLAYER: usize = 0x0267_38d0;
 const CREATE_PLAYER_PROLOGUE: [u8; 10] = [0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xC0, 0x01, 0x00, 0x00];
-const APPLY_OUTFIT: usize = 0x0277_8520;
+pub(crate) const APPLY_OUTFIT: usize = 0x0277_8520;
 const APPLY_OUTFIT_PROLOGUE: [u8; 19] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x08, 0x01, 0x00, 0x00];
 const BUILD_PED: usize = 0x00dc_3fb0;
 const BUILD_PED_PROLOGUE: [u8; 14] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x60];
@@ -388,6 +388,9 @@ impl Lead {
         };
         // SAFETY: the 16 bytes of ours for this lead's look, written on the game's own thread.
         unsafe { std::ptr::copy_nonoverlapping(new.as_ptr(), look as *mut u8, 12) };
+        if key == VICKI_KEY && self.index == 0 {
+            prepare_vicki(other.number, count);
+        }
         self.skin_worn.store(skin.is_some(), Relaxed);
         if skin.is_none() {
             ask_files(self.number.load(Relaxed) as u32, look);
@@ -865,7 +868,7 @@ impl Lead {
     /// `appearance`: the look picked, unless what is asked for is that look, one of the
     /// character's own ordinary looks (the game's own ped of that character keeps its looks),
     /// or a single piece the game adds.
-    fn body_worn(&self, appearance: u64) -> Option<u64> {
+    fn body_worn(&self, appearance: u64, ped: u64, wrapper: bool) -> Option<u64> {
         let look = self.look.load(Relaxed) as u64;
         if look == 0 || appearance < 0x1_0000 {
             return None;
@@ -877,6 +880,21 @@ impl Lead {
         let filed = mem::u32(appearance as usize + 4)?;
         if kind == 1 || (kind == 4 && filed as usize == self.filed.load(Relaxed)) {
             return None;
+        }
+        if kind == 3 && self.live_wardrobe() {
+            if let Some(target) = wardrobe_target(ped, local_player(), wrapper) {
+                let parts = look_pieces(appearance).unwrap_or_default();
+                let vicki = self.other.load(Relaxed) == VICKI_KEY;
+                let pass = if vicki {
+                    VICKI_CORE.lock().is_ok_and(|core| vicki_complete(&core, &parts))
+                } else { mandy_complete(&parts) };
+                if LIVE_REPORTS.fetch_add(1, Relaxed) < 180 {
+                    say(format_args!("{} wardrobe {target}: {} parts, {}", if vicki {"Vicki"} else {"Mandy"}, parts.len(),
+                        if pass { "live" } else { "preset fallback" }));
+                    if vicki {say(format_args!("Vicki wardrobe {target} components: {}",shown(&parts)));}
+                }
+                return if pass { None } else { Some(look) };
+            }
         }
         // Test 26 (2026-12-09): a story script that re-dresses the lead over and over (the pendant
         // loop) made the lead flicker with Body: Theirs, with the wardrobe on or off: this path
@@ -1181,7 +1199,7 @@ unsafe extern "C" fn outfit_entered(regs: *mut Regs) {
     let Some(lead) = record.and_then(lead_of_record) else {
         // "Body: theirs": a ped of the character's own model, which the lead is built from.
         if let Some(lead) = record.and_then(|r| LEADS.iter().find(|l| l.body_theirs() && r != 0 && l.other_record.load(Relaxed) as u64 == r)) {
-            if let Some(look) = lead.body_worn(regs.rdx) {
+            if let Some(look) = lead.body_worn(regs.rdx, regs.rcx, regs.ret == at(WRAPPER_DRESS_SITE + 5) as u64) {
                 lead.body_files();
                 wears_said(lead, "body: theirs: dressed in the look picked", regs.rdx, regs.rcx, regs.ret);
                 regs.rdx = look;
@@ -1321,7 +1339,7 @@ unsafe extern "C" fn piece_added(regs: *mut Regs) {
     if guarded != 0 && regs.rdx as u32 == guarded as u32 && NEUTRAL[0].load(Relaxed) != 0 {
         let lead = &LEADS[((guarded >> 32) as usize).saturating_sub(1).min(LEADS.len() - 1)];
         let held = lead.wearing_pieces.lock().map(|worn| worn.contains(&piece)).unwrap_or(true);
-        if !held {
+        if !held && !lead.live_wardrobe() {
             if KEPT_OUT_SAID.fetch_add(1, Relaxed) < 60 {
                 say(format_args!(
                     "{} wears: the game adds {:08x}:{:08x} by itself to the outfit it is putting together (state {:#x}, from game+{from:#x}); the look picked in F5 does not hold it and the wardrobe is OFF: kept out",
@@ -1682,7 +1700,9 @@ fn fit_states(new: u32, ret: u64, ids: &[u32], what: &str) {
     // the other states are emptied and the first of them is given the worn look's remaining
     // pieces. Base and items together are then the look picked in F5, piece for piece.
     for lead in &LEADS {
-        if !lead.known() || !lead.wearing() || (settings::wardrobe(lead.index) != Wardrobe::Off && !lead.body_theirs()) {
+        if !lead.known() || !lead.wearing() || lead.live_wardrobe()
+            || (settings::wardrobe(lead.index) != Wardrobe::Off && !lead.body_theirs())
+        {
             continue;
         }
         let worn: Pieces = lead.wearing_pieces.lock().map(|p| p.clone()).unwrap_or_default();
@@ -3252,4 +3272,106 @@ pub fn code_ready(base: usize) -> bool {
         && check(CREATE_PLAYER, &CREATE_PLAYER_PROLOGUE)
         && call(WRAPPER_DRESS_SITE, APPLY_OUTFIT)
         && call(EVERY_FRAME_SITE, EVERY_FRAME_TARGET)
+}
+
+// Body components shared by Mandy's presets in the supported game build.
+const MANDY_COMMON: [u32; 26] = [
+    0x03ff7512, 0x0a2d00a2, 0x14e0819e, 0x1959e557, 0x2d338191,
+    0x53f9a174, 0x5d788b10, 0x72c83830, 0x75d96b01, 0x7733f39e,
+    0x78dbdd55, 0x806b7d17, 0x8ee41e40, 0x9342c964, 0x9a20772d,
+    0xa28df068, 0xa58d2940, 0xadb206b7, 0xba26c63b, 0xbdee046e,
+    0xca9a0cef, 0xda41b1ae, 0xe180d739, 0xe2cf81e3, 0xe50b1137,
+    0xe98904df,
+];
+static LIVE_REPORTS: AtomicUsize = AtomicUsize::new(0);
+
+// A non-player request is only a preview candidate. The same wrapper can
+// be used elsewhere, so the full component check remains mandatory.
+fn wardrobe_target(ped: u64, player: u64, from_wrapper: bool) -> Option<&'static str> {
+    if ped == 0 {
+        None
+    } else if ped == player {
+        Some("player")
+    } else if from_wrapper {
+        Some("preview-candidate")
+    } else {
+        None
+    }
+}
+
+fn mandy_complete(pieces: &[(u32,u32)]) -> bool {
+    !lucias_body(pieces) && MANDY_COMMON.iter().all(|id| pieces.contains(&(*id, 0x44e21c90)))
+}
+
+
+impl Lead {
+    fn live_wardrobe(&self) -> bool {
+        settings::supports_live(self.index) && settings::wardrobe(0) != Wardrobe::Off
+            && !settings::restore() && self.other.load(Relaxed) == settings::character(0).key
+    }
+}
+
+#[cfg(test)]
+mod mandy_wardrobe_tests {
+    use super::*;
+    #[test]
+    fn mandy_parts_and_targets() {
+        let mut parts = MANDY_COMMON.map(|v| (v,0x44e21c90)).to_vec();
+        assert!(mandy_complete(&parts));
+        parts[0].1 = 0;
+        assert!(!mandy_complete(&parts));
+        parts[0].1 = 0x44e21c90;
+        parts.push((LUCIA_BODY[0], 0));
+        assert!(!mandy_complete(&parts));
+        parts.pop();
+        parts.pop();
+        assert!(!mandy_complete(&parts));
+        assert_eq!(wardrobe_target(0,0,true),None);
+        assert_eq!(wardrobe_target(42,42,false),Some("player"));
+        assert_eq!(wardrobe_target(43,42,true),Some("preview-candidate"));
+        assert_eq!(wardrobe_target(43,42,false),None);
+    }
+}
+
+// Learn the invariant component/variant pairs only from the game's numbered presets.
+// Do not incorporate fitting-room outfits, player outfits or the extra composed look.
+static VICKI_CORE: Mutex<Pieces> = Mutex::new(Vec::new());
+fn common_vicki(looks: &[Pieces]) -> Pieces {
+    if looks.len()!=15 || looks.iter().any(|l| l.len()<20) { return vec![]; }
+    let mut core=looks[0].clone();
+    core.sort_unstable();
+    core.dedup();
+    core.retain(|p| looks.iter().all(|l| l.contains(p)));
+    if core.len()<16 || core.iter().all(|p| MANDY_COMMON.contains(&p.0)) {return vec![];}
+    core
+}
+fn prepare_vicki(number:u32,count:usize) {
+    let mut looks=Vec::new();
+    if count==15 {
+        for i in 0..count {
+            let (look,_)=look_of(number,i);
+            if let Some(p)=look_pieces(look.as_ptr() as u64) { looks.push(p); }
+        }
+    }
+    let core=common_vicki(&looks);
+    say(format_args!("Vicki wardrobe: {}/{} presets, {} invariant parts: {}",looks.len(),count,core.len(),shown(&core)));
+    if let Ok(mut dest)=VICKI_CORE.lock(){ *dest=core; }
+}
+fn vicki_complete(core:&[(u32,u32)],parts:&[(u32,u32)]) -> bool {
+    !core.is_empty() && core.iter().all(|p|parts.contains(p))
+        && !parts.iter().any(|p| LUCIA_BODY.contains(&p.0) && !core.contains(p))
+}
+#[test]
+fn vicki_presets_and_optional_components() {
+    let base:Pieces=(1..=22).map(|i|(i,1)).collect();
+    let looks:Vec<Pieces>=(0..15).map(|i|{let mut p=base.clone();p.push((100+i,1));p}).collect();
+    let core=common_vicki(&looks);
+    assert_eq!(core,base);
+    assert!(common_vicki(&looks[..14]).is_empty());
+    assert!(!vicki_complete(&[],&base));
+    let mut p=base.clone();
+    for n in 201..205 {p.push((n,2));assert!(vicki_complete(&core,&p));}
+    p.push((LUCIA_BODY[0],1));assert!(!vicki_complete(&core,&p));
+    p.pop();p[0].1=3;assert!(!vicki_complete(&core,&p));
+    p.remove(0);assert!(!vicki_complete(&core,&p));
 }
