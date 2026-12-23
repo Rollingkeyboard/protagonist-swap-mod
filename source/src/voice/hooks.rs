@@ -338,7 +338,7 @@ unsafe fn finish(ctx: &Ctx, hook: u8, st: &HookStats, h: HANDLE, buf: *mut u8, r
     }
     // PRIVATE build: the gate again, right at the splice decision (it may have gone off while
     // this read was in the original).
-    if !crate::voice::gate_on() {
+    if !crate::voice::active_ctx().is_some_and(|current| std::ptr::eq(current, ctx)) {
         return;
     }
     let state = crate::voice::STATE.load(Acquire);
@@ -426,7 +426,7 @@ unsafe extern "system" fn h2(fh: HANDLE, ev: HANDLE, apc: *mut u8, apc_ctx: *mut
         return real(fh, ev, apc, apc_ctx, iosb, buf, len, byte_off, key);
     }
     // PRIVATE build: the gate off, the read passes through untouched (as with no voice mod).
-    let ctx = if crate::voice::gate_on() { crate::voice::ctx().filter(|c| c.pack.is_some() || c.cfg.log_reads) } else { None };
+    let ctx = crate::voice::active_ctx();
     // Phase 0 log build: with the gate off, reads inside cut_window are still observed (log
     // only; nothing spliced, not counted in STATS).
     let cut = if ctx.is_none() { crate::voice::ctx().filter(|c| c.cfg.cut_window.is_some()) } else { None };
@@ -540,7 +540,7 @@ unsafe extern "system" fn h1(h: HANDLE, buf: *mut u8, len: u32, nread: *mut u32,
     }
     let real: ReadFileFn = std::mem::transmute(REAL_H1.load(Acquire));
     // PRIVATE build: the gate off, the read passes through untouched (as with no voice mod).
-    let ctx = if crate::voice::gate_on() { crate::voice::ctx().filter(|c| c.pack.is_some() || c.cfg.log_reads) } else { None };
+    let ctx = crate::voice::active_ctx();
     // Phase 0 log build: the gate off, cut_window reads are still observed (log only).
     let cut = if ctx.is_none() { crate::voice::ctx().filter(|c| c.cfg.cut_window.is_some()) } else { None };
     let pre = if (ctx.is_some() || cut.is_some()) && ov.is_null() { file_pos(h) } else { None };
@@ -969,7 +969,7 @@ mod tests {
         crate::voice::CTX.store(Box::into_raw(ctx), SeqCst);
         crate::voice::STATE.store(crate::voice::splice::ARMED, SeqCst);
         // PRIVATE build: the user's gate on (the gate-off case is at the end).
-        crate::voice::GATE.store(true, SeqCst);
+        crate::voice::GATE.store(2, SeqCst);
         unsafe {
             REAL_H1.store(proc("kernel32.dll", b"ReadFile\0"), SeqCst);
             REAL_H2.store(proc("ntdll.dll", b"NtReadFile\0"), SeqCst);
@@ -1118,7 +1118,7 @@ mod tests {
 
         // PRIVATE build: the gate off with splicing ARMED: H1 and H2 pass every read through
         // untouched and do not even count it (as with no voice mod).
-        crate::voice::GATE.store(false, SeqCst);
+        crate::voice::GATE.store(0, SeqCst);
         let (c1, c2) = (stats::H1.calls.load(SeqCst), stats::H2.calls.load(SeqCst));
         let s0 = stats::SPLICES.load(SeqCst);
         fa.seek(SeekFrom::Start(0x2F00)).unwrap();
@@ -1135,11 +1135,40 @@ mod tests {
         assert_eq!((stats::H1.calls.load(SeqCst), stats::H2.calls.load(SeqCst)), (c1, c2), "gate off: not even counted");
         assert_eq!(stats::SPLICES.load(SeqCst), s0);
         // On again: spliced again.
-        crate::voice::GATE.store(true, SeqCst);
+        crate::voice::GATE.store(2, SeqCst);
         let mut buf = vec![0u8; 0x200];
         unsafe { h2(ha, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), &mut iosb, buf.as_mut_ptr(), 0x200, &off, std::ptr::null()) };
         assert_eq!(buf, &expected[0x2F80..0x3180], "gate on again: spliced");
-        crate::voice::GATE.store(false, SeqCst);
+        crate::voice::GATE.store(0, SeqCst);
+
+        // Switch without restarting. An absent Mandy pack must not use Vicki.
+        crate::voice::GATE.store(3, SeqCst);
+        let read_voice = || {
+            let mut status = Iosb { status: 0, information: 0 };
+            let mut data = vec![0u8; 0x200];
+            unsafe { h2(ha, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), &mut status, data.as_mut_ptr(), 0x200, &off, std::ptr::null()) };
+            data
+        };
+        assert_eq!(read_voice(), &archive[0x2F80..0x3180]);
+        let mut other = vec![RangeIn { abs: 0x3000, orig: archive[0x3000..0x3100].to_vec(), repl: repl.clone(), line_id: 0x12345678 }];
+        other[0].repl.fill(0x42);
+        let mut original = archive[0x2F80..0x3180].to_vec();
+        original[0x80..0x180].fill(0x42);
+        let other_pack = crate::voice::pack::Pack::parse(leak(pack(archive.len() as u64, &[(0, 16, crate::voice::crc::crc32(&archive[..16]))], &other, &[]))).unwrap();
+        let other_ctx = Box::new(Ctx {
+            cfg: crate::voice::ini::Cfg::default(),
+            pack: Some(other_pack),
+            story_id: Some(story_id), audio_id: Some(audio_id),
+            line_hits: vec![AtomicU32::new(0)].into_boxed_slice(),
+            line_bits: vec![AtomicU64::new(0)].into_boxed_slice(),
+            dec_written: (0..3).map(|_| AtomicU32::new(0)).collect(),
+        });
+        crate::voice::MANDY_CTX.store(Box::into_raw(other_ctx), SeqCst);
+        assert_eq!(read_voice(), original);
+        crate::voice::GATE.store(2, SeqCst);
+        assert_eq!(read_voice(), &expected[0x2F80..0x3180]);
+        crate::voice::GATE.store(0, SeqCst);
+        crate::voice::MANDY_CTX.store(std::ptr::null_mut(), SeqCst);
 
         // ---- Phase 0 log build: cut_window reads observed, gate on or off; nothing changes ----
         let p2 = crate::voice::pack::Pack::parse(leak(pack(archive.len() as u64, &[(0, 16, crate::voice::crc::crc32(&archive[..16]))], &ranges, &[]))).unwrap();
@@ -1199,14 +1228,14 @@ mod tests {
         assert_eq!(c(0, |s| &s.pending) + c(0, |s| &s.async_), a0 + 1);
         drop(fo);
         // Gate on: spliced exactly as before, counted as gate_on and as a cutscene splice.
-        crate::voice::GATE.store(true, SeqCst);
+        crate::voice::GATE.store(2, SeqCst);
         let (gon, cs0) = (c(1, |s| &s.gate_on), stats::CUT_SPLICES.load(SeqCst));
         let off: i64 = 0x2F80;
         let mut buf = vec![0u8; 0x200];
         unsafe { h2(ha, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), &mut iosb, buf.as_mut_ptr(), 0x200, &off, std::ptr::null()) };
         assert_eq!(buf, &expected[0x2F80..0x3180], "cut, gate on: spliced as before");
         assert_eq!((c(1, |s| &s.gate_on), stats::CUT_SPLICES.load(SeqCst)), (gon + 1, cs0 + 1));
-        crate::voice::GATE.store(false, SeqCst);
+        crate::voice::GATE.store(0, SeqCst);
         assert!(stats::cut_lines(1)[1].starts_with("CUTSTATS t=1s H2 reads="));
 
         crate::voice::STATE.store(crate::voice::splice::OFF, SeqCst);

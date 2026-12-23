@@ -132,7 +132,7 @@ enum Item {
     Moves(usize),
     Places,
     Mod,
-    /// PRIVATE build: Vicki's own voice on Lucia's lines.
+    /// Voice replacement for Lucia dialogue.
     Voice,
     MenuKey,
     /// The characters' own bodies, for both leads: very experimental, so last of all.
@@ -144,11 +144,11 @@ fn under(lead: usize) -> Vec<Item> {
     let key = settings::character(lead).key;
     if key == 0 {
         // Alpha 2.1: a lead as themselves can still fight like the other lead.
-        return vec![Item::Moves(lead)];
+        return if lead == 0 { vec![Item::Moves(lead), Item::Voice] } else { vec![Item::Moves(lead)] };
     }
     let mut list = vec![Item::Outfit(lead), Item::Wardrobe(lead), Item::Moves(lead)];
-    // PRIVATE build: the voice toggle lives in Lucia's card, and only while she plays as Vicki.
-    if lead == 0 && settings::character(0).id == "vicki" {
+    // Manual voice choices are independent of Lucia's appearance.
+    if lead == 0 {
         list.push(Item::Voice);
     }
     list
@@ -285,7 +285,7 @@ fn item_text(item: Item) -> (&'static str, String) {
         ),
         Item::Places => ("Swap places", on_off(settings::swap_places())),
         Item::Mod => ("Mod", on_off(!settings::restore())),
-        Item::Voice => ("Vicki voice", on_off(settings::voice())),
+        Item::Voice => ("Voice", if settings::voice() { settings::voice_label() } else { "Lucia" }.into()),
         Item::MenuKey => ("Menu key", if CAPTURE.load(Relaxed) { "Press a key...".into() } else { settings::menu_key_name() }),
         Item::OwnBody => ("Own body", on_off(settings::own_body())),
     }
@@ -322,7 +322,12 @@ fn item_help(item: Item) -> String {
         }
         Item::OwnBody => "Characters use their own skeleton: no wardrobe, partner scenes may break; after a load".into(),
         Item::Mod => if settings::restore() { "Lucia and Jason are as the game has them" } else { "On" }.into(),
-        Item::Voice => voice_help(settings::voice(), settings::restore(), settings::character(0).id).into(),
+        Item::Voice => match settings::voice_label() {
+            "Lucia" => "Original Lucia dialogue",
+            "Auto" => voice_help(settings::voice(), settings::restore(), settings::character(0).id),
+            "Mandy" => voice_help(settings::voice(), settings::restore(), "mandy"),
+            _ => voice_help(settings::voice(), settings::restore(), "vicki"),
+        }.into(),
         Item::MenuKey => {
             if CAPTURE.load(Relaxed) {
                 if PAD.load(Relaxed) {
@@ -337,16 +342,16 @@ fn item_help(item: Item) -> String {
     }
 }
 
-/// PRIVATE build: the help line of the "Vicki voice" row.
+/// Show when a voice pack is unavailable instead of promising a replacement.
 fn voice_help(on: bool, mod_off: bool, lucia: &str) -> &'static str {
-    if !on {
-        "Lucia's lines in her own voice"
-    } else if mod_off {
-        "Only while the mod is on"
-    } else if lucia != "vicki" {
-        "Only while Lucia plays as Vicki"
-    } else {
-        "Vicki's voice on Lucia's lines; lines already heard after a load"
+    if !on { return "Lucia's lines in her own voice"; }
+    if mod_off { return "Only while the mod is on"; }
+    match lucia {
+        "mandy" if crate::voice::available(3) => "Mandy for covered lines, Lucia for the rest",
+        "vicki" if crate::voice::available(2) => "Vicki for covered lines, Lucia for the rest",
+        "mandy" => "Mandy pack unavailable, using Lucia",
+        "vicki" => "Vicki pack unavailable, using Lucia",
+        _ => "Original Lucia dialogue",
     }
 }
 
@@ -398,8 +403,8 @@ fn change(item: Item, step: i32) {
             crate::log(&format!("menu: characters' own bodies (very experimental) {}", if settings::own_body() { "ON" } else { "OFF" }));
         }
         Item::Voice => {
-            settings::set_voice(!settings::voice());
-            crate::log(&format!("menu: vicki voice {}", if settings::voice() { "ON" } else { "OFF" }));
+            settings::cycle_voice(step);
+            crate::log(&format!("menu: voice {}", settings::voice_label()));
         }
         Item::MenuKey => {
             CAPTURE.store(true, Relaxed);
@@ -1382,10 +1387,10 @@ mod private_tests {
 
     #[test]
     fn voice_help_lines() {
-        assert_eq!(voice_help(true, false, "lucia"), "Only while Lucia plays as Vicki");
-        assert_eq!(voice_help(true, false, "mandy"), "Only while Lucia plays as Vicki");
+        assert_eq!(voice_help(true, false, "lucia"), "Original Lucia dialogue");
+        assert!(voice_help(true, false, "mandy").starts_with("Mandy"));
         assert_eq!(voice_help(true, true, "vicki"), "Only while the mod is on");
-        assert!(voice_help(true, false, "vicki").starts_with("Vicki's voice"));
+        assert!(voice_help(true, false, "vicki").starts_with("Vicki"));
         assert_eq!(voice_help(false, false, "vicki"), "Lucia's lines in her own voice");
     }
 }

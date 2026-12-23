@@ -40,9 +40,13 @@ The list is in groups:
 
 Each character comes with their own outfits, from 9 for Mandy to 45 for Cal and Raul.
 
-## Vicki's voice
+## Voice selection
 
-While Lucia plays as Vicki, Lucia's lines are spoken in **Vicki's voice**, in gameplay and in the cutscenes (211 scenes). It is built into the mod file, which is why the file is about 800 MB. Turn it on or off with **Vicki voice** in Lucia's card in F5. Lucia's grunts and breaths are not in Vicki's voice yet.
+While Lucia plays as Vicki, Lucia's lines are spoken in **Vicki's voice**, in gameplay and in the cutscenes (211 scenes). It is built into the mod file, which is why the file is about 800 MB. Choose **Voice** in Lucia's card in F5. Lucia's grunts and breaths are not in Vicki's voice yet.
+
+**Auto** follows Vicki or Mandy when either replaces Lucia. **Lucia** keeps original dialogue. **Vicki** and **Mandy** select a voice independently of the model. Missing packs and lines without replacements keep the original dialogue. Changes apply to new reads, so cached dialogue may require a reload.
+
+Mandy requires a compatible external `mandy-voice.pack` beside the DLL. No Mandy audio is included. Restart after installing or replacing a pack. Existing INI files default to Auto and the legacy `vicki_voice` switch still controls whether replacements are enabled.
 
 The voice is for personal use only: do not extract it, share it on its own, or use it to train other voices.
 
@@ -106,7 +110,7 @@ Lucia and Jason each have a card. Up/Down choose a row, Left/Right change it, F5
 - **Lucia plays as** / **Jason plays as**: the character, or Herself / Himself. **Enter** (or A) opens the grid of everyone, with the game's own portraits for the main characters and initials for the rest.
 - **Outfit**: that character's own outfit, from 0. Vicki has one more after her last, **Base skin**.
 - **Wardrobe**: **On**, clothes from the game's wardrobe and shops go on the character; **Off**, the character stays in the outfit above.
-- **Vicki voice** (Lucia's card, when she plays as Vicki): On or Off.
+- **Voice** (Lucia's card): Auto, Lucia, Vicki or Mandy.
 - **Body**, **Moves**, **Swap places**, **Mod** and **Menu key**.
 
 Your choices are kept in `protagonist-swap.ini` next to the mod file.
