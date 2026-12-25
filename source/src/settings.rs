@@ -428,7 +428,7 @@ const HEAD: &str = "\
 ; jason_wardrobe: off or on, the same for Jason.
 ; jason: jason (himself), or a character's id (cal, boobie, drequan, raul, brian, vicki, mattia, ...).   jason_look: that character's outfit, from 0.
 ; swap_places: on, the character a lead plays as is shown as that lead (no doubles in scenes); off, as the game has them.
-; voice_mode: auto, lucia, vicki, mandy (external mandy-voice.pack, restart after installation)
+; voice_mode: auto, lucia, vicki, mandy (embedded or external packs, restart after installation)
 ; lucia_moves, jason_moves: whose fighting moves the lead gets: own (the lead's), other (the other lead's) or theirs (the character's own); shows after a load.
 ; menu_key: the key that opens and closes the menu (also set in the menu itself): F1 to F12, A to Z, 0 to 9, Numpad0 to Numpad9, Insert, Delete, Home, End, PageUp, PageDown, Pause, ScrollLock, Tab, or a Windows virtual-key code like 0x2D. F5 by default.
 ; game_dir: the folder of your game (the one with game_scarlett_master.exe), only needed if the menu shows no pictures of the characters; read when the menu is first opened.

@@ -28,6 +28,9 @@ mod registry;
 mod roster;
 mod settings;
 mod ttdb;
+mod live_swap;
+#[cfg(all(feature="bodymix",not(test)))]
+mod integrated;
 mod ui;
 /// PRIVATE build: vicki-voice built in (Vicki's own voice on Lucia's lines while she plays as Vicki).
 mod voice;
@@ -278,6 +281,8 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
     // The menu (F5), with the menu's keys hidden from the game while it is open.
     if installed {
         log(&iat::install());
+        #[cfg(all(feature="bodymix",not(test)))]
+        std::thread::spawn(integrated::start);
         std::thread::spawn(ui::run);
     }
 

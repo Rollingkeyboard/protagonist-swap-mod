@@ -137,6 +137,7 @@ enum Item {
     MenuKey,
     /// The characters' own bodies, for both leads: very experimental, so last of all.
     OwnBody,
+    LiveSwap,
 }
 
 /// The items under a lead's "plays as": only the moves while the lead is themselves.
@@ -160,7 +161,7 @@ fn items() -> Vec<Item> {
         list.push(Item::Plays(lead));
         list.extend(under(lead));
     }
-    list.extend([Item::Places, Item::Mod, Item::MenuKey, Item::OwnBody]);
+    list.extend([Item::Places, Item::Mod, Item::MenuKey, Item::OwnBody, Item::LiveSwap]);
     list
 }
 
@@ -185,7 +186,7 @@ fn layout() -> (Vec<(Item, RECT)>, Vec<RECT>, i32) {
         rows.extend(under(lead).into_iter().map(|it| (it, ROW_H)));
         card(rows, &mut y);
     }
-    card(vec![(Item::Places, ROW_H), (Item::Mod, ROW_H), (Item::MenuKey, ROW_H), (Item::OwnBody, ROW_H)], &mut y);
+    card(vec![(Item::Places, ROW_H), (Item::Mod, ROW_H), (Item::MenuKey, ROW_H), (Item::OwnBody, ROW_H), (Item::LiveSwap, ROW_H)], &mut y);
     (places, cards, y + FOOT_H)
 }
 
@@ -287,6 +288,7 @@ fn item_text(item: Item) -> (&'static str, String) {
         Item::Mod => ("Mod", on_off(!settings::restore())),
         Item::Voice => ("Voice", if settings::voice() { settings::voice_label() } else { "Lucia" }.into()),
         Item::MenuKey => ("Menu key", if CAPTURE.load(Relaxed) { "Press a key...".into() } else { settings::menu_key_name() }),
+        Item::LiveSwap => ("Live Model Swap", crate::live_swap::label().into()),
         Item::OwnBody => ("Own body", on_off(settings::own_body())),
     }
 }
@@ -320,6 +322,7 @@ fn item_help(item: Item) -> String {
                 "The game's own one stays as they are".into()
             }
         }
+        Item::LiveSwap => "Right: rebuild Lucia as Mandy/Vicki on foot. Left: cancel pending request.".into(),
         Item::OwnBody => "Own skeleton after loading. Mandy and Vicki support Live Wardrobe. Partner scenes may break.".into(),
         Item::Mod => if settings::restore() { "Lucia and Jason are as the game has them" } else { "On" }.into(),
         Item::Voice => match settings::voice_label() {
@@ -398,6 +401,7 @@ fn change(item: Item, step: i32) {
             settings::set_restore(!settings::restore());
             crate::log(&format!("menu: mod {}", if settings::restore() { "OFF" } else { "ON" }));
         }
+        Item::LiveSwap => { crate::live_swap::request(step < 0); }
         Item::OwnBody => {
             settings::set_own_body(!settings::own_body());
             crate::log(&format!("menu: characters' own bodies (very experimental) {}", if settings::own_body() { "ON" } else { "OFF" }));

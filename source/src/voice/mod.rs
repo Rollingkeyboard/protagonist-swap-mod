@@ -176,6 +176,15 @@ fn beside_dll(name: &str) -> PathBuf {
 
 fn resolve(p: &str) -> PathBuf {
     let pb = PathBuf::from(p);
+    if let Some(short) = match p {
+        "mandy-voice.pack" => Some("mandy.pack"),
+        "vicki-voice.pack" => Some("vicki.pack"),
+        "vicki-fx.pack" => Some("vicki-fx.pack"),
+        _ => None,
+    } {
+        let nested = beside_dll("BodyMix").join("voices").join(short);
+        if nested.is_file() { return nested; }
+    }
     if pb.is_absolute() {
         pb
     } else {
@@ -297,7 +306,7 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
     let mut ready = splice::OFF;
     for (route, name) in [(3, "Mandy"), (2, "Vicki")] {
         let mandy = route == 3;
-        if mandy && !resolve("mandy-voice.pack").is_file() {
+        if mandy && bundled(0).is_none() && !resolve("mandy-voice.pack").is_file() {
             logring::text("VOICE Mandy optional pack absent, using original dialogue");
             continue;
         }
@@ -369,7 +378,7 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
                 Ok((_f, size, id)) => {
                     logring::text(format!("ARCHIVE audio {} size {size} fileid {id}", path.display()));
                     audio_id = Some(id);
-                    if !mandy && state != splice::OFF && resolve("vicki-fx.pack").is_file() {
+                    if !mandy && state != splice::OFF && (bundled(1).is_some() || resolve("vicki-fx.pack").is_file()) {
                         match load_vicki_fx(&_f,size,cfg) {
                             Ok(fx) => {
                                 logring::text(format!("VOICE Vicki FX ready: {} lines",fx.lines.len()));
@@ -461,12 +470,14 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
 fn load_pack(cfg: &ini::Cfg, mandy: bool) -> Option<Pack> {
     let mut path = if mandy { resolve("mandy-voice.pack") } else { resolve(&cfg.pack) };
     let t0 = Instant::now();
-    // One-file build: with no pack file beside the DLL, use the pack carried inside the DLL.
-    let inside = !mandy && !path.exists() && SELF_PATH.get().is_some();
-    if inside {
-        path = SELF_PATH.get().unwrap().clone();
-    }
-    let loaded = if inside { win::embedded_pack(&path) } else { win::load_pack(&path, cfg.pack_ram) };
+    let embedded = bundled(if mandy {0} else {2});
+    let inside = embedded.is_some() || (!mandy && !path.exists() && SELF_PATH.get().is_some());
+    if inside { path = SELF_PATH.get()?.clone(); }
+    let loaded = match embedded {
+        Some(data) => Ok(data),
+        None if inside => win::embedded_pack(&path),
+        None => win::load_pack(&path, cfg.pack_ram),
+    };
     let data = match loaded {
         Ok(d) => d,
         Err(e) => {
@@ -491,7 +502,7 @@ fn load_pack(cfg: &ini::Cfg, mandy: bool) -> Option<Pack> {
     logring::text(format!(
         "PACK {}{} v1.{} id {:08x} lines {} ranges {} guards {} probes {} blob {} bytes built {}Z load {} {} ms",
         path.display(),
-        if inside { " (inside the DLL)" } else { "" },
+        if inside { if mandy {" (Mandy inside DLL)"} else {" (Vicki inside DLL)"} } else { "" },
         h.ver_minor,
         h.header_crc32,
         p.lines.len(),
@@ -500,7 +511,7 @@ fn load_pack(cfg: &ini::Cfg, mandy: bool) -> Option<Pack> {
         p.probes.len(),
         h.blob_size,
         utc_text(h.build_time as u64),
-        if cfg.pack_ram { "ram" } else { "map" },
+        if cfg.pack_ram && !inside { "ram" } else { "map" },
         t0.elapsed().as_millis()
     ));
     if cfg.verify_pack_blob {
@@ -826,10 +837,63 @@ mod tests {
 
 static VICKI_FX: std::sync::OnceLock<Pack> = std::sync::OnceLock::new();
 fn load_vicki_fx(file:&std::fs::File,size:u64,cfg:&ini::Cfg)->Result<Pack,String>{
-    let data=win::load_pack(&resolve("vicki-fx.pack"),true).map_err(|e|format!("{e}"))?;
+    let data=match bundled(1) {
+        Some(bytes) => { logring::text("VOICE Vicki FX inside DLL"); bytes }
+        None => win::load_pack(&resolve("vicki-fx.pack"),true)?,
+    };
     let p=Pack::parse(data)?;
     p.check_blob()?;
     guard::check(&p,size,cfg.dry_run,|o,b|read_full(file,o,b)).map_err(|e|e.log_line())?;
     guard::check_ranges(&p,|o,b|read_full(file,o,b)).map_err(|e|e.log_line())?;
     Ok(p)
+}
+
+// [PE][Mandy][Vicki FX][u64 Mandy start][u64 FX start][BMVOICE1][Vicki][u64 Vicki start][VVPKTAIL]
+// Keep the legacy Vicki footer readable by existing pack tools.
+fn split_bundle(bytes: &[u8]) -> Option<[&[u8]; 3]> {
+    let tail = bytes.len().checked_sub(16)?;
+    let offset = |at: usize| usize::try_from(u64::from_le_bytes(bytes.get(at..at.checked_add(8)?)?.try_into().ok()?)).ok();
+    if bytes.get(tail+8..)? != win::TAIL_MAGIC { return None; }
+    let v = offset(tail)?;
+    let idx = v.checked_sub(24)?;
+    if v > tail || bytes.get(idx+16..v)? != b"BMVOICE1" { return None; }
+    let m = offset(idx)?;
+    let fx = offset(idx+8)?;
+    let parts = [bytes.get(m..fx)?,bytes.get(fx..idx)?,bytes.get(v..tail)?];
+    parts.iter().all(|x|x.starts_with(b"VVPK")).then_some(parts)
+}
+
+fn bundled(index: usize) -> Option<&'static [u8]> {
+    static PACKS: std::sync::OnceLock<Option<[&'static [u8];3]>> = std::sync::OnceLock::new();
+    let path = SELF_PATH.get()?;
+    PACKS.get_or_init(||split_bundle(win::load_pack(path,false).ok()?)).as_ref()?.get(index).copied()
+}
+
+#[test]
+fn combined_voices_bounds_and_order() {
+    let mut data = b"MZVVPKmVVPKf".to_vec();
+    data.extend(2u64.to_le_bytes());
+    data.extend(7u64.to_le_bytes());
+    data.extend(b"BMVOICE1VVPKv");
+    data.extend(36u64.to_le_bytes());
+    data.extend(b"VVPKTAIL");
+    assert_eq!(split_bundle(&data),Some([&b"VVPKm"[..],&b"VVPKf"[..],&b"VVPKv"[..]]));
+    for n in 0..data.len(){assert!(split_bundle(&data[..n]).is_none());}
+    for field in [12,20,41]{
+        let mut bad=data.clone();
+        bad[field..field+8].fill(255);
+        assert!(split_bundle(&bad).is_none());
+    }
+}
+
+#[test]
+#[ignore]
+fn verify_local_combined_voices() {
+    let path=std::env::var("BODYMIX_DLL").unwrap();
+    let parts=split_bundle(win::load_pack(std::path::Path::new(&path),false).unwrap()).unwrap();
+    for (name,bytes) in ["Mandy","Vicki FX","Vicki"].into_iter().zip(parts){
+        let pack=Pack::parse(bytes).unwrap();
+        pack.check_blob().unwrap();
+        println!("{}: {} records verified",name,pack.lines.len());
+    }
 }

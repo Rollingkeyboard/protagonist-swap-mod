@@ -3375,3 +3375,17 @@ fn vicki_presets_and_optional_components() {
     p.pop();p[0].1=3;assert!(!vicki_complete(&core,&p));
     p.remove(0);assert!(!vicki_complete(&core,&p));
 }
+
+pub(crate) fn live_target() -> u64 {
+    let l=&LEADS[0];
+    if BASE.load(Relaxed)==0 || !l.known() || !l.body_theirs() || l.status.load(Relaxed)!=READY || l.busy.load(Relaxed)
+        || settings::swap_places() {return 0}
+    let c=settings::character(0);
+    if !matches!(c.id,"mandy"|"vicki") || c.key!=l.other.load(Relaxed){return 0}
+    // Mission and activity flags on the supported 1.0.2.1 image only.
+    for (instruction,flag) in [(0x03eb0740usize,0x098f84a8usize),(0x03e95de0,0x09e40e38)] {
+        let Some(disp)=mem::u32(at(instruction+2)) else{return 0};
+        if (instruction as i64+6+disp as i32 as i64)!=flag as i64 || mem::u8(at(flag))!=Some(0){return 0}
+    }
+    c.key
+}
