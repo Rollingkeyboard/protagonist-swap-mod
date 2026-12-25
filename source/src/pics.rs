@@ -91,7 +91,10 @@ const PORTRAITS: &[(&str, u64)] = &[
 /// roster, and which of them it shows is not settled), the shared grey silhouette, and Kordell's,
 /// which is not fit for a menu.
 /// Off in alpha 2.4: only the real portraits are shown, initials for everyone else.
-const PHONE_PICTURES: bool = false;
+// Mandy has no cutout portrait. Keep all other contact photos opt-in.
+fn show_contact(id: &str) -> bool {
+    id == "mandy"
+}
 #[rustfmt::skip]
 const AVATARS: &[(&str, u64)] = &[
     ("baelux", 0x199c_0ad1_0143_a49d),
@@ -280,7 +283,7 @@ pub fn load(folder: Option<&Path>, places: impl Iterator<Item = (&'static str, P
     let mut own = folder.map(|f| own_files(f, &mut failed)).unwrap_or_default();
 
     let wanted: Vec<(&str, u64, bool)> =
-        PORTRAITS.iter().map(|p| (p.0, p.1, true)).chain(AVATARS.iter().filter(|_| PHONE_PICTURES).map(|a| (a.0, a.1, false))).collect();
+        PORTRAITS.iter().map(|p| (p.0, p.1, true)).chain(AVATARS.iter().filter(|a| show_contact(a.0)).map(|a| (a.0, a.1, false))).collect();
     let keys: Vec<u64> = wanted.iter().map(|w| w.1).collect();
     let found = find(places);
     let mut packed: Vec<(usize, &str, bool, Vec<u8>)> = Vec::new();
@@ -681,6 +684,13 @@ impl Drop for GdiPlus {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    #[test]
+    fn mandy_uses_her_contact_but_vicki_keeps_her_portrait() {
+        let contacts: Vec<_> = AVATARS.iter().filter(|a| show_contact(a.0)).copied().collect();
+        assert_eq!(contacts, [("mandy", 0x7027_4b59_cd28_5231)]);
+        assert!(PORTRAITS.iter().any(|a| a.0 == "vicki"));
+    }
 
     #[test]
     fn every_number_belongs_to_one_character() {
