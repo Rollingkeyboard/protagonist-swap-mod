@@ -310,7 +310,8 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
             logring::text("VOICE Mandy optional pack absent, using original dialogue");
             continue;
         }
-        let pack = load_pack(cfg, mandy);
+        let mut paired_fx = None;
+        let pack = load_pack(cfg, mandy, &mut paired_fx);
         if pack.is_none() {
             logring::text(format!("VOICE {name} unavailable, using original dialogue"));
             continue;
@@ -378,8 +379,8 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
                 Ok((_f, size, id)) => {
                     logring::text(format!("ARCHIVE audio {} size {size} fileid {id}", path.display()));
                     audio_id = Some(id);
-                    if !mandy && state != splice::OFF && (bundled(1).is_some() || resolve("vicki-fx.pack").is_file()) {
-                        match load_vicki_fx(&_f,size,cfg) {
+                    if !mandy && state != splice::OFF && (paired_fx.is_some() || bundled(1).is_some() || resolve("vicki-fx.pack").is_file()) {
+                        match load_vicki_fx(&_f,size,cfg,paired_fx) {
                             Ok(fx) => {
                                 logring::text(format!("VOICE Vicki FX ready: {} lines",fx.lines.len()));
                                 let _ = VICKI_FX.set(fx);
@@ -467,7 +468,7 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
     }
 }
 
-fn load_pack(cfg: &ini::Cfg, mandy: bool) -> Option<Pack> {
+fn load_pack(cfg: &ini::Cfg, mandy: bool, paired_fx: &mut Option<&'static [u8]>) -> Option<Pack> {
     let mut path = if mandy { resolve("mandy-voice.pack") } else { resolve(&cfg.pack) };
     let t0 = Instant::now();
     let embedded = bundled(if mandy {0} else {2});
@@ -485,6 +486,12 @@ fn load_pack(cfg: &ini::Cfg, mandy: bool) -> Option<Pack> {
             return None;
         }
     };
+    let data = if !mandy && !inside {
+        match split_vicki(data) {
+            Ok((story, fx)) => { *paired_fx = fx; story }
+            Err(e) => { logring::text(format!("PACK FAIL {e}")); return None; }
+        }
+    } else { data };
     let p = match Pack::parse(data) {
         Ok(p) => p,
         Err(e) => {
@@ -836,10 +843,13 @@ mod tests {
 }
 
 static VICKI_FX: std::sync::OnceLock<Pack> = std::sync::OnceLock::new();
-fn load_vicki_fx(file:&std::fs::File,size:u64,cfg:&ini::Cfg)->Result<Pack,String>{
-    let data=match bundled(1) {
+fn load_vicki_fx(file:&std::fs::File,size:u64,cfg:&ini::Cfg,paired:Option<&'static [u8]>)->Result<Pack,String>{
+    let data=if let Some(bytes)=paired {
+        logring::text("VOICE Vicki FX from combined external pack");
+        bytes
+    } else { match bundled(1) {
         Some(bytes) => { logring::text("VOICE Vicki FX inside DLL"); bytes }
-        None => win::load_pack(&resolve("vicki-fx.pack"),true)?,
+        None => win::load_pack(&resolve("vicki-fx.pack"),true)?, }
     };
     let p=Pack::parse(data)?;
     p.check_blob()?;
@@ -895,5 +905,51 @@ fn verify_local_combined_voices() {
         let pack=Pack::parse(bytes).unwrap();
         pack.check_blob().unwrap();
         println!("{}: {} records verified",name,pack.lines.len());
+    }
+}
+
+// Two independent VVPK indexes: story000.rpf followed by audio.rpf, then a footer.
+fn split_vicki(data: &[u8]) -> Result<(&[u8], Option<&[u8]>), &'static str> {
+    if !data.ends_with(b"BMVFX001") { return Ok((data, None)); }
+    let end = data.len().checked_sub(16).ok_or("short Vicki footer")?;
+    let offset = usize::try_from(u64::from_le_bytes(data[end..end+8].try_into().unwrap()))
+        .map_err(|_| "invalid Vicki FX offset")?;
+    if offset > end { return Err("Vicki FX offset out of bounds"); }
+    let (story, fx) = data[..end].split_at(offset);
+    if !story.starts_with(b"VVPK") || !fx.starts_with(b"VVPK") {
+        return Err("invalid Vicki pack boundary");
+    }
+    Ok((story, Some(fx)))
+}
+
+#[test]
+fn split_external_vicki_pack() {
+    assert_eq!(split_vicki(b"VVPKold"), Ok((&b"VVPKold"[..],None)));
+    assert!(split_vicki(b"BMVFX001").is_err());
+    let mut data = b"VVPKstoryVVPKfx".to_vec();
+    data.extend(9u64.to_le_bytes());
+    data.extend(b"BMVFX001");
+    assert_eq!(split_vicki(&data),Ok((&b"VVPKstory"[..],Some(&b"VVPKfx"[..]))));
+    for bad in [0u64, 8, 15, u64::MAX] {
+        data[15..23].copy_from_slice(&bad.to_le_bytes());
+        assert!(split_vicki(&data).is_err());
+    }
+}
+
+#[test]
+#[ignore]
+fn verify_paired_vicki_archives() {
+    let file = std::env::var("BM_VICKI").unwrap();
+    let data = win::load_pack(std::path::Path::new(&file), false).unwrap();
+    let (story, fx) = split_vicki(data).unwrap();
+    for (bytes, key) in [(story,"VV_ARCHIVE"),(fx.unwrap(),"BM_AUDIO")] {
+        let p = Pack::parse(bytes).unwrap();
+        p.check_blob().unwrap();
+        let path = std::env::var(key).unwrap();
+        let (f,size,_) = open_archive(std::path::Path::new(&path)).unwrap();
+        let state = guard::check(&p,size,false,|o,b|read_full(&f,o,b)).unwrap_or_else(|e|panic!("{}",e.log_line()));
+        assert_eq!(state,splice::ARMED);
+        guard::check_ranges(&p,|o,b|read_full(&f,o,b)).unwrap_or_else(|e|panic!("{}",e.log_line()));
+        println!("{key}: {} lines, {} ranges verified",p.lines.len(),p.ranges.len());
     }
 }

@@ -2,11 +2,17 @@
 
 Local Windows x64 Darner test build based on b481ab7. ViceHook 0.29.2 provides the game script thread. No Kerosene dependency. The pickup and story workers share that thread and write to protagonist-swap.log. Voice diagnostics stay in vicki-voice.log.
 
-## Lite 1 (recommended, separate voice packs)
+## Lite 2 (recommended, one pack per character)
 
-Use the Lite package to upgrade the tested stable Vicki build. Exit Darner and run .\Install.ps1 -Apply in BodyMixLite1. Keep the original mandy-voice.pack and vicki-fx.pack beside the DLL. The installer adds vicki-voice.pack, backs up the old DLL and disables known standalone pickup/story ASIs. Keep the existing INIs. Run .\Install.ps1 -Rollback from this same folder to reverse the upgrade. The contents of the old DLL include the original Vicki voice data.
+Use the Lite package to upgrade the tested stable Vicki build. Exit Darner and run .\Install.ps1 -Apply in BodyMixLite2. Keep mandy-voice.pack beside the DLL. The installer renames the old vicki-fx.pack to a rollback backup. The installer adds vicki-voice.pack, backs up the old DLL and disables known standalone pickup/story ASIs. Keep the existing INIs. Run .\Install.ps1 -Rollback from this same folder to reverse the upgrade. The contents of the old DLL include the original Vicki voice data.
 
-For subsequent code builds, use the Cargo output directly, without bundle_voices.py. Optionally run strip --strip-debug -o protagonist-swap.dll source/target/release/protagonist_swap.dll. Stage Install-Lite.ps1 as Install.ps1 with the DLL, its SHA-256 sidecar and the separate Vicki dialogue pack for this migration. The existing optional BodyMix/voices directory takes priority over flat paths. Verify external pack paths in vicki-voice.log. The embedded build instructions below are a separate distribution option.
+Build the new pack with Python 3.11+ using an unused destination
+
+    python merge_vicki.py story.pack vicki-fx.pack vicki-voice.pack
+
+The combined file contains both unmodified VVPK payloads and a 16-byte footer. Use the matching Lite 2 DLL. The loader still supports legacy separate packs. Look for "VOICE Vicki FX from combined external pack" and "VOICE Vicki FX ready" in vicki-voice.log. To verify offline, set BM_VICKI to the new pack, VV_ARCHIVE to story000.rpf and BM_AUDIO to audio.rpf, then run the ignored verify_paired_vicki_archives test.
+
+For subsequent code builds, use the Cargo output directly, without bundle_voices.py. Optionally run strip --strip-debug -o protagonist-swap.dll source/target/release/protagonist_swap.dll. Stage Install-Lite.ps1 as Install.ps1 with the DLL, its SHA-256 sidecar and the combined Vicki pack for this migration. The existing optional BodyMix/voices directory takes priority over flat paths. Verify external pack paths in vicki-voice.log. The embedded build instructions below are a separate distribution option.
 
 ## Installation (embedded edition only)
 
