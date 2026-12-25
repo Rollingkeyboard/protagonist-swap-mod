@@ -885,9 +885,14 @@ impl Lead {
             if let Some(target) = wardrobe_target(ped, local_player(), wrapper) {
                 let parts = look_pieces(appearance).unwrap_or_default();
                 let vicki = self.other.load(Relaxed) == VICKI_KEY;
+                let preview = !vicki && target == "preview-candidate" && mandy_preview(&parts);
+                if preview && PREVIEW_REPORTS.fetch_add(1, Relaxed)<300 {
+                    say(format_args!("Mandy shop preview: accepted {} parts, look={:#x} ped={ped:#x}",
+                        parts.len(), mem::u32(appearance as usize).unwrap_or_default()));
+                }
                 let pass = if vicki {
                     VICKI_CORE.lock().is_ok_and(|core| vicki_complete(&core, &parts))
-                } else { mandy_complete(&parts) };
+                } else { preview || mandy_complete(&parts) };
                 if LIVE_REPORTS.fetch_add(1, Relaxed) < 180 {
                     say(format_args!("{} wardrobe {target}: {} parts, {}", if vicki {"Vicki"} else {"Mandy"}, parts.len(),
                         if pass { "live" } else { "preset fallback" }));
@@ -3297,6 +3302,63 @@ fn wardrobe_target(ped: u64, player: u64, from_wrapper: bool) -> Option<&'static
     } else {
         None
     }
+}
+
+static PREVIEW_REPORTS: AtomicUsize = AtomicUsize::new(0);
+
+// The shop builds a temporary outfit with some preset components removed.
+// Allow only the three exact omissions observed on the preview wrapper.
+// Keep the original body check on the actual player, including on exit.
+fn mandy_preview(parts: &[(u32,u32)]) -> bool {
+    if parts.len()<26 || lucias_body(parts) { return false; }
+    let mut omitted=[0u32;3];
+    let mut n=0;
+    for id in MANDY_COMMON {
+        let mut found=false;
+        for &(component,kind) in parts {
+            if component==id {
+                if found || kind!=0x44e21c90 { return false; }
+                found=true;
+            }
+        }
+        if !found {
+            if n==omitted.len() { return false; }
+            omitted[n]=id;
+            n+=1;
+        }
+    }
+    matches!(&omitted[..n], [0x5d788b10] | [0x72c83830] | [0x0a2d00a2,0x7733f39e,0x8ee41e40])
+}
+
+#[test]
+fn mandy_shop_guards() {
+    for missing in [&[0x5d788b10][..], &[0x72c83830], &[0x0a2d00a2,0x7733f39e,0x8ee41e40]] {
+        let mut p:Pieces=MANDY_COMMON.iter().filter(|x| !missing.contains(*x)).map(|&v|(v,0x44e21c90)).collect();
+        p.extend((1..10).map(|v|(v,1)));
+        assert!(mandy_preview(&p));
+        assert!(!mandy_complete(&p));
+        p.push((LUCIA_BODY[0],0));
+        assert!(!mandy_preview(&p));p.pop();
+        p.push((missing[0],0));assert!(!mandy_preview(&p));p.pop();
+        p.remove(0);assert!(!mandy_preview(&p));
+    }
+}
+
+#[test]
+#[ignore]
+fn replay_mandy_shop() {
+    let text=std::fs::read_to_string(std::env::var("BODYMIX_REPLAY").unwrap()).unwrap();
+    let mut counts=[0;3];
+    for line in text.lines(){
+        let p:Pieces=line.split_whitespace().filter_map(|x|{
+            let (a,b)=x.split_once(':')?;
+            Some((u32::from_str_radix(a,16).ok()?,u32::from_str_radix(b,16).ok()?))
+        }).collect();
+        assert!(!mandy_complete(&p)&&mandy_preview(&p));
+        counts[match p.len(){34=>0,37=>1,36=>2,_=>panic!("unexpected fixture")}]+=1;
+    }
+    assert!(counts.iter().all(|n| *n>0));
+    println!("Replayed 34/37/36: {counts:?}");
 }
 
 fn mandy_complete(pieces: &[(u32,u32)]) -> bool {
