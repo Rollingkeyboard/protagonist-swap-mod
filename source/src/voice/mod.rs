@@ -23,7 +23,7 @@ pub(crate) mod logring;
 #[allow(dead_code)]
 mod pack;
 mod splice;
-mod stats;
+pub(crate) mod stats;
 mod win;
 #[cfg(test)]
 mod xcheck_real;

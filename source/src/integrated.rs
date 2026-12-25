@@ -3,7 +3,17 @@ extern "C" {
     fn startBodyMix(request: extern "system" fn(u32)->u64, logger: extern "C" fn(*const c_char))->i32;
 }
 extern "C" fn line(s:*const c_char) {
-    if !s.is_null(){crate::log(&unsafe{CStr::from_ptr(s)}.to_string_lossy());}
+    if s.is_null(){return;}
+    let text=unsafe{CStr::from_ptr(s)}.to_string_lossy();
+    if text.starts_with("Dialogue:") {
+        use crate::voice::{stats, GATE};
+        use std::sync::atomic::Ordering::Relaxed;
+        let voice=match GATE.load(Relaxed){3=>"Mandy",2=>"Vicki",_=>"original"};
+        crate::log(&format!("{text} route={voice} storyReads={} audioReads={} splices={} missed={}",
+            stats::H1.story_reads.load(Relaxed)+stats::H2.story_reads.load(Relaxed),
+            stats::H1.audio_reads.load(Relaxed)+stats::H2.audio_reads.load(Relaxed),
+            stats::SPLICES.load(Relaxed),stats::MISSED.load(Relaxed)));
+    } else {crate::log(&text); }
 }
 pub fn start(){
     for _ in 0..120 {

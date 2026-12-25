@@ -94,6 +94,44 @@ void scan(Ped player,Vector3 here,Time now){
  drops.erase(std::remove_if(drops.begin(),drops.end(),[&](const Drop& d){return now>=d.until;}),drops.end());
 }
 
+// Read only the two dialogue shortcuts. No input suppression or speech writes.
+void dialogueTick(Ped p,uint64_t id){
+ static auto readPad=reinterpret_cast<decltype(&getPadState)>(
+    GetProcAddress(GetModuleHandleW(L"ViceHook.dll"),"getPadState"));
+ if(!readPad)return;
+ VhPad pad{};
+ if(!readPad(&pad))return;
+ static WORD previous=0;
+ const WORD held=pad.rightTrigger>30?(pad.buttons&0x5000):0;
+ WORD press=held&~previous;previous=held;
+ static Time until=0,next=0;
+ static int last=-1;
+ static Ped owner{};
+ const auto now=GetTickCount64();
+ if(!press&&(!until||now<next))return;
+ if(press){owner=p;until=now+6000;last=-1;}
+ if(owner!=p){until=0;return;}
+ next=now+75;
+ static const bool any=nativeExists(0xA05C61368D6F8DCAULL);
+ static const bool ambient=nativeExists(0x66F840526F8D374BULL);
+ static const bool scripted=nativeExists(0x338F7B0B33655E72ULL);
+ static const bool disabled=nativeExists(0x95D3C0006CD3D2F6ULL);
+ static const bool name=nativeExists(0xAB0564C417F0A05FULL);
+ int a=any?int(!!AUDIO::IS_ANY_SPEECH_PLAYING(p)):-1;
+ int b=ambient?int(!!AUDIO::IS_AMBIENT_SPEECH_PLAYING(p)):-1;
+ int c=scripted?int(!!AUDIO::IS_SCRIPTED_SPEECH_PLAYING(p)):-1;
+ int d=disabled?int(!!AUDIO::IS_AMBIENT_SPEECH_DISABLED(p)):-1;
+ int flags=81+a+3*b+9*c+27*d;
+ bool end=now>=until;
+ if(!press&&!end&&last==flags)return;
+ last=flags;
+ const char* event=press?(press==0x5000?"RT+A+X":press==0x1000?"RT+A":"RT+X"):end?"end":"state";
+ char buf[220];
+ std::snprintf(buf,sizeof buf,"Dialogue: %s model=%016llx any=%d ambient=%d scripted=%d disabled=%d voiceHash=%08x",
+  event,(unsigned long long)id,a,b,c,d,name?unsigned(AUDIO::GET_AMBIENT_VOICE_NAME_HASH(p)):0u);
+ integratedLog(buf);
+ if(end)until=0;
+}
 void loop(){
  hatRef=nativeExists(0x625203BDE08EB185ULL);
  hatSwitch=nativeExists(0x109F8E3B535BA223ULL);
@@ -110,6 +148,7 @@ void loop(){
    last={};continue;
   }
   auto id=model(p);
+  dialogueTick(p,id);
   if(last!=p||prior!=id){
    recent.clear();drops.clear();ready=false;state=-1;next=report=0;
    last=p;prior=id;
