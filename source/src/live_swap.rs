@@ -26,6 +26,7 @@ pub fn label() -> &'static str {
         4 => "Blocked",
         5 => "Check log",
         6 => "Retry return",
+        7 => "Check position",
         _ => "Ready",
     }
 }
@@ -67,7 +68,7 @@ pub extern "system" fn request_event(op: u32) -> u64 {
         }
     } else if op == 1 {
         return crate::wears::live_target();
-    } else if (3..=6).contains(&op) {
+    } else if (3..=7).contains(&op) {
         STATE.store(op, Relaxed);
         crate::log(&format!(
             "Live Model Swap: {}",
@@ -75,6 +76,7 @@ pub extern "system" fn request_event(op: u32) -> u64 {
                 3 => "Lucia identity and model verified",
                 4 => "blocked before rebuild",
                 6 => "stand-in active, retry return",
+                7 => "position not confirmed; do not save",
                 _ => "model unconfirmed",
             }
         ));
