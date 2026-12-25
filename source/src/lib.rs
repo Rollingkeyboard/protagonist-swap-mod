@@ -167,19 +167,13 @@ pub(crate) fn log(line: &str) {
 
 unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
     let host = module_path(std::ptr::null_mut());
-    // PRIVATE build: the built-in vicki-voice starts first, as vicki-voice.dll's own worker did
-    // right after its attach (its own thread: reads vicki-voice.ini, loads the pack, checks the
-    // archive; its hooks stay inert until the settings below open the gate). Its read hook (H2)
-    // is the host exe's own import of ntdll!NtReadFile, which VODKA, larp (CNF, larp-more-better)
-    // and Darner all read the game's files through. VODKA: from its mods folder only (as in the
-    // build proven on 0.7.3). larp* and darner*: from a mods folder or as winmm.dll. On every host
-    // the exe must import NtReadFile, or the voice is not started.
+    // Darner Native reads archives through its linked runtime.
     let kind = host_kind(&host);
-    let has_ntreadfile = voice::host_imports_ntreadfile();
+    let has_ntreadfile = kind.is_some() && voice::select_reader(kind == Some("darner"));
     let voice_why_not: Option<String> = match kind {
         None => Some(format!("host exe {} is not vodka.exe, larp*.exe or darner*.exe", host.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned()))),
         Some("vodka") if AS_PROXY => Some("vodka.exe with this DLL as winmm.dll (VODKA: use its mods folder)".to_string()),
-        Some(_) if !has_ntreadfile => Some("the host exe does not import ntdll!NtReadFile (the voice's read hook)".to_string()),
+        Some(_) if !has_ntreadfile => Some("no supported voice reader imports ntdll!NtReadFile".to_string()),
         Some(_) => None,
     };
     let voice_host = voice_why_not.is_none();

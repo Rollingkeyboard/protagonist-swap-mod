@@ -433,7 +433,10 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
         } else {
             logring::text("HOOK H2 off by ini");
         }
-        if cfg.hook_h1 || cfg.hook_h4 {
+        if READER.get().is_some_and(|r|r.native) {
+            if cfg.hook_h1 { hooks::install_native_reads(); }
+            logring::text("Darner Native: Classic offsets disabled");
+        } else if cfg.hook_h1 || cfg.hook_h4 {
             std::thread::spawn(move || game_and_slots(cfg));
         } else {
             logring::text("HOOK H1 off by ini");
@@ -457,6 +460,7 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
                     logring::text(l);
                 }
             }
+            if READER.get().is_some_and(|r|r.native) { hooks::native_summary(); }
             for l in hooks::watchdog_lines() {
                 logring::text(l);
             }
@@ -607,11 +611,38 @@ pub(crate) fn game_dir_for_log() -> (Option<PathBuf>, &'static str) {
     }
 }
 
-/// Whether the host exe imports ntdll!NtReadFile (H2's slot). Without it the voice cannot splice.
-pub(crate) fn host_imports_ntreadfile() -> bool {
+// The selected module is either the main executable or its statically linked Native runtime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Reader { base: usize, slot: usize, native: bool }
+static READER: std::sync::OnceLock<Reader> = std::sync::OnceLock::new();
+
+fn choose_reader(exe: usize, native: Option<usize>, slot: impl Fn(usize)->Option<usize>) -> Option<Reader> {
+    let base = native.unwrap_or(exe);
+    if base == 0 { return None; }
+    Some(Reader {base, slot:slot(base)?, native:native.is_some()})
+}
+
+pub(crate) fn select_reader(darner: bool) -> bool {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    let host = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
-    host != 0 && win::import_slot(host, "ntdll.dll", "NtReadFile").is_some()
+    let exe = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
+    if exe == 0 {return false;}
+    let native = if darner && win::import_slot(exe,"darner_native.dll","darner_start").is_some() {
+        let name:Vec<u16>="darner_native.dll".encode_utf16().chain([0]).collect();
+        Some(unsafe { GetModuleHandleW(name.as_ptr()) } as usize)
+    } else {None};
+    let Some(r)=choose_reader(exe,native,|base|win::import_slot(base,"ntdll.dll","NtReadFile")) else {return false};
+    let Some((lo,hi))=win::image_range(r.base) else {return false};
+    if r.slot<lo || r.slot>hi.saturating_sub(std::mem::size_of::<usize>()) {return false;}
+    READER.set(r).is_ok()
+}
+
+#[test]
+fn reader_routes() {
+    assert_eq!(choose_reader(1,None,|b|Some(b+10)),Some(Reader{base:1,slot:11,native:false}));
+    assert_eq!(choose_reader(1,Some(2),|b|Some(b+10)),Some(Reader{base:2,slot:12,native:true}));
+    assert_eq!(choose_reader(1,Some(0),|_|Some(11)),None);
+    assert_eq!(choose_reader(1,Some(2),|b|(b==1).then_some(11)),None);
+    assert_eq!(choose_reader(1,None,|_|None),None);
 }
 
 /// The runtime settings that change how the game's files are read, when set (empty otherwise).
@@ -812,7 +843,8 @@ mod tests {
         let rpf=std::path::Path::new(&path);
         let t0 = std::time::Instant::now();
         let data = crate::voice::win::load_pack(std::path::Path::new(&pack), false).expect("load_pack");
-        let p = crate::voice::pack::Pack::parse(data).expect("parse (incl. parity checks)");
+        let (story, _) = super::split_vicki(data).expect("voice container");
+        let p = crate::voice::pack::Pack::parse(story).expect("parse (incl. parity checks)");
         p.check_blob().expect("blob crc");
         eprintln!("PACK {pack} id {:08x} lines {} ranges {} parsed+blob crc in {} ms", p.header.header_crc32, p.lines.len(), p.ranges.len(), t0.elapsed().as_millis());
         let (f, size, id) = super::open_archive(rpf).expect("open");

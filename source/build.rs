@@ -11,7 +11,7 @@ fn main() {
         let sdk = std::path::PathBuf::from(std::env::var_os("VICEHOOK_SDK").expect("Set VICEHOOK_SDK")).join("inc");
         println!("cargo:rerun-if-env-changed=VICEHOOK_SDK");
         println!("cargo:rerun-if-changed={}",sdk.display());
-        for src in ["../integrated.cpp","../story.cpp","../pickup.cpp"] {
+        for src in ["../integrated.cpp","../story.cpp","../pickup.cpp","../wardrobe.hpp","../look_store.hpp"] {
             println!("cargo:rerun-if-changed={src}");
         }
         let obj=out.join("integrated.o");

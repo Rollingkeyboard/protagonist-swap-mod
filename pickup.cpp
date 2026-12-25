@@ -196,6 +196,7 @@ void loop(){
   }
   auto id=model(p);
   dialogueTick(p,id);
+  if(wardrobe::tick(p,id)) continue;
   if(last!=p||prior!=id){
    recent.clear();drops.clear();ready=false;state=-1;next=report=0;
    last=p;prior=id;

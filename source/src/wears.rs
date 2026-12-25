@@ -874,6 +874,9 @@ impl Lead {
             return None;
         }
         if mem::u64(appearance as usize) == mem::u64(look as usize) {
+            if self.live_wardrobe() && ped != 0 && ped == local_player() {
+                wardrobe_event(self.other.load(Relaxed), 2);
+            }
             return None;
         }
         let kind = mem::u8(appearance as usize + 8)? & 0xf;
@@ -885,15 +888,17 @@ impl Lead {
             if let Some(target) = wardrobe_target(ped, local_player(), wrapper) {
                 let parts = look_pieces(appearance).unwrap_or_default();
                 let vicki = self.other.load(Relaxed) == VICKI_KEY;
-                let preview = !vicki && target == "preview-candidate" && mandy_preview(&parts);
+                let candidate = target == "preview-candidate";
+                let preview = !vicki && candidate && mandy_preview(&parts);
                 if preview && PREVIEW_REPORTS.fetch_add(1, Relaxed)<300 {
                     say(format_args!("Mandy shop preview: accepted {} parts, look={:#x} ped={ped:#x}",
                         parts.len(), mem::u32(appearance as usize).unwrap_or_default()));
                 }
                 let pass = if vicki {
-                    VICKI_CORE.lock().is_ok_and(|core| vicki_complete(&core, &parts))
-                } else { preview || mandy_complete(&parts) };
-                if LIVE_REPORTS.fetch_add(1, Relaxed) < 180 {
+                    VICKI_CORE.lock().is_ok_and(|core| vicki_complete(&core, &parts) || vicki_style(&core, &parts))
+                } else { mandy_complete(&parts) || mandy_preview(&parts) };
+                wardrobe_event(self.other.load(Relaxed), if candidate { 1 } else if pass { 3 } else { 2 });
+                if LIVE_REPORTS.fetch_add(1, Relaxed) < 180 || target == "player" {
                     say(format_args!("{} wardrobe {target}: {} parts, {}", if vicki {"Vicki"} else {"Mandy"}, parts.len(),
                         if pass { "live" } else { "preset fallback" }));
                     if vicki {say(format_args!("Vicki wardrobe {target} components: {}",shown(&parts)));}
@@ -2069,6 +2074,7 @@ unsafe extern "C" fn build_entered(regs: *mut Regs) {
     }
     own_moves(lead, !(wearing && lead.body_theirs()) && !settings::restore());
     if wearing && lead.body_theirs() {
+        if lead.index == 0 { WARDROBE_BUILD.fetch_add(1, Relaxed); }
         // "Body: theirs": the model's number is the character's, the look the one picked.
         let (other, look) = (lead.other_number.load(Relaxed) as u64, lead.look.load(Relaxed) as u64);
         lead.body_files();
@@ -3307,11 +3313,67 @@ fn wardrobe_target(ped: u64, player: u64, from_wrapper: bool) -> Option<&'static
 static PREVIEW_REPORTS: AtomicUsize = AtomicUsize::new(0);
 
 // The shop builds a temporary outfit with some preset components removed.
-// Allow only the three exact omissions observed on the preview wrapper.
-// Keep the original body check on the actual player, including on exit.
+// Allow only the exact omission sets observed on the preview wrapper.
+// The same omissions occur when committing a style to the player.
+static STYLE_EVENTS: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+fn wardrobe_event(key: u64, event: usize) {
+    let slot = &STYLE_EVENTS[(key == VICKI_KEY) as usize];
+    // Keep preview generation separate so a same-frame player event cannot hide it.
+    if event == 1 { slot.fetch_add(4, Relaxed); }
+    else { let _ = slot.fetch_update(Relaxed, Relaxed, |v| Some(((v+0x100000000)&!3)|event)); }
+}
+pub(crate) fn style_events(vicki: bool) -> u64 {
+    STYLE_EVENTS[vicki as usize].load(Relaxed) as u64
+}
+
+fn vicki_style(core: &[(u32,u32)], parts: &[(u32,u32)]) -> bool {
+    if core.len()<16 || parts.len()<core.len() ||
+        parts.iter().any(|p| LUCIA_BODY.contains(&p.0) && !core.contains(p)) { return false; }
+    let mut missing = Vec::new();
+    for &pair in core {
+        if parts.contains(&pair) {continue;}
+        if pair.1!=0x44e21c90 || parts.iter().any(|p|p.0==pair.0) {return false;}
+        missing.push(pair.0);
+    }
+    missing.sort_unstable();
+    known_style_gaps(&missing)
+}
+fn known_style_gaps(ids:&[u32])->bool {
+    // The three linked IDs disappear together. Each of the two other
+    // omissions may occur independently of that group on preview and commit.
+    let mut linked = 0;
+    for &id in ids {
+        match id {
+            0x5d788b10 | 0x72c83830 => (),
+            0x0a2d00a2 | 0x7733f39e | 0x8ee41e40 => linked += 1,
+            _ => return false,
+        }
+    }
+    !ids.is_empty() && ids.windows(2).all(|w|w[0]<w[1]) && matches!(linked,0|3)
+}
+
+#[test]
+fn vicki_style_guard() {
+    for gaps in [&[0x5d788b10,0x72c83830][..], &[0x0a2d00a2,0x5d788b10,0x72c83830,0x7733f39e,0x8ee41e40], &[0x0a2d00a2,0x72c83830,0x7733f39e,0x8ee41e40], &[0x0a2d00a2,0x5d788b10,0x7733f39e,0x8ee41e40]] {
+        let mut core:Pieces=(1..=20).map(|i|(i,1)).collect();
+        let mut parts=core.clone();
+        core.extend(gaps.iter().map(|&id|(id,0x44e21c90)));
+        parts.extend((90..96).map(|id|(id,1)));
+        assert!(vicki_style(&core,&parts));
+        parts.push((gaps[0],0));
+        assert!(!vicki_style(&core,&parts));
+    }
+    let mut core:Pieces=(1..=20).map(|i|(i,1)).collect();
+    core.push((0x5d788b10,0x44e21c90));
+    let mut parts=core[..20].to_vec();
+    parts.push((90,1));
+    assert!(vicki_style(&core,&parts));
+    parts.push((LUCIA_BODY[0],0));assert!(!vicki_style(&core,&parts));
+    parts.pop();parts[0]=(99,1);assert!(!vicki_style(&core,&parts));
+}
 fn mandy_preview(parts: &[(u32,u32)]) -> bool {
     if parts.len()<26 || lucias_body(parts) { return false; }
-    let mut omitted=[0u32;3];
+    let mut omitted=[0u32;5];
     let mut n=0;
     for id in MANDY_COMMON {
         let mut found=false;
@@ -3327,12 +3389,18 @@ fn mandy_preview(parts: &[(u32,u32)]) -> bool {
             n+=1;
         }
     }
-    matches!(&omitted[..n], [0x5d788b10] | [0x72c83830] | [0x0a2d00a2,0x7733f39e,0x8ee41e40])
+    known_style_gaps(&omitted[..n])
 }
 
 #[test]
+fn reject_partial_style_groups() {
+    assert!(!known_style_gaps(&[0x0a2d00a2,0x7733f39e]));
+    assert!(!known_style_gaps(&[0x5d788b10,0x5d788b10]));
+    assert!(!known_style_gaps(&[0x5d788b10,0x72c83830,0xdeadbeef]));
+}
+#[test]
 fn mandy_shop_guards() {
-    for missing in [&[0x5d788b10][..], &[0x72c83830], &[0x0a2d00a2,0x7733f39e,0x8ee41e40]] {
+    for missing in [&[0x5d788b10][..], &[0x0a2d00a2,0x5d788b10,0x72c83830,0x7733f39e,0x8ee41e40], &[0x0a2d00a2,0x72c83830,0x7733f39e,0x8ee41e40], &[0x5d788b10,0x72c83830], &[0x0a2d00a2,0x5d788b10,0x7733f39e,0x8ee41e40], &[0x72c83830], &[0x0a2d00a2,0x7733f39e,0x8ee41e40]] {
         let mut p:Pieces=MANDY_COMMON.iter().filter(|x| !missing.contains(*x)).map(|&v|(v,0x44e21c90)).collect();
         p.extend((1..10).map(|v|(v,1)));
         assert!(mandy_preview(&p));
@@ -3438,16 +3506,29 @@ fn vicki_presets_and_optional_components() {
     p.remove(0);assert!(!vicki_complete(&core,&p));
 }
 
-pub(crate) fn live_target() -> u64 {
+pub(crate) static WARDROBE_BUILD: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn wardrobe_model() -> u64 {
+    if LEADS[0].live_wardrobe() { selected_body() } else { 0 }
+}
+
+fn selected_body() -> u64 {
     let l=&LEADS[0];
     if BASE.load(Relaxed)==0 || !l.known() || !l.body_theirs() || l.status.load(Relaxed)!=READY || l.busy.load(Relaxed)
         || settings::swap_places() {return 0}
     let c=settings::character(0);
     if !matches!(c.id,"mandy"|"vicki") || c.key!=l.other.load(Relaxed){return 0}
+    c.key
+}
+
+pub(crate) fn live_target() -> u64 {
+    let key = selected_body();
+    if key == 0 { return 0; }
     // Mission and activity flags on the supported 1.0.2.1 image only.
     for (instruction,flag) in [(0x03eb0740usize,0x098f84a8usize),(0x03e95de0,0x09e40e38)] {
         let Some(disp)=mem::u32(at(instruction+2)) else{return 0};
         if (instruction as i64+6+disp as i32 as i64)!=flag as i64 || mem::u8(at(flag))!=Some(0){return 0}
     }
-    c.key
+    key
 }

@@ -51,7 +51,30 @@ pub fn request(cancel: bool) {
 fn allowed(key: u64, selected: u64, age: Duration) -> bool {
     key != 0 && key == selected && age <= Duration::from_secs(2)
 }
+static RESTORE_LOOK: Mutex<Option<(Instant,u64,usize)>> = Mutex::new(None);
+pub fn restore_look() {
+    let key = crate::wears::live_target();
+    if key != 0 && online() {
+        if let Ok(mut slot) = RESTORE_LOOK.lock() {
+            *slot = Some((Instant::now(),key,crate::settings::look(0)));
+        }
+    }
+}
 pub extern "system" fn request_event(op: u32) -> u64 {
+    match op {
+        16 => {
+            if let Some((at,key,look))=RESTORE_LOOK.lock().ok().and_then(|mut s|s.take()) {
+                if look==crate::settings::look(0)&&allowed(key,crate::wears::live_target(),at.elapsed()) {return key;}
+            }
+            return 0;
+        }
+        10 => return crate::wears::wardrobe_model(),
+        11 => return crate::wears::live_target(),
+        12 => return crate::wears::WARDROBE_BUILD.load(Relaxed) as u64,
+        13 => return crate::settings::look(0) as u64,
+        14 | 15 => return crate::wears::style_events(op == 15),
+        _ => {}
+    }
     if op == 0 {
         if let Ok(mut t) = LAST.lock() {
             *t = Some(Instant::now())
