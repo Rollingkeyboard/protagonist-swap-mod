@@ -2,7 +2,13 @@
 
 Local Windows x64 Darner test build based on b481ab7. ViceHook 0.29.2 provides the game script thread. No Kerosene dependency. The pickup and story workers share that thread and write to protagonist-swap.log. Voice diagnostics stay in vicki-voice.log.
 
-## Installation
+## Lite 1 (recommended, separate voice packs)
+
+Use the Lite package to upgrade the tested stable Vicki build. Exit Darner and run .\Install.ps1 -Apply in BodyMixLite1. Keep the original mandy-voice.pack and vicki-fx.pack beside the DLL. The installer adds vicki-voice.pack, backs up the old DLL and disables known standalone pickup/story ASIs. Keep the existing INIs. Run .\Install.ps1 -Rollback from this same folder to reverse the upgrade. The contents of the old DLL include the original Vicki voice data.
+
+For subsequent code builds, use the Cargo output directly, without bundle_voices.py. Optionally run strip --strip-debug -o protagonist-swap.dll source/target/release/protagonist_swap.dll. Stage Install-Lite.ps1 as Install.ps1 with the DLL, its SHA-256 sidecar and the separate Vicki dialogue pack for this migration. The existing optional BodyMix/voices directory takes priority over flat paths. Verify external pack paths in vicki-voice.log. The embedded build instructions below are a separate distribution option.
+
+## Installation (embedded edition only)
 
 Keep an independent manual save. Exit Darner. Run .\Install.ps1 for preflight, then .\Install.ps1 -Apply. The script checks the stable DLL, ViceHook and known add-ons. It backs up the DLL and disables matching BodyMixPickup.asi, BodyMixStory.asi, mandy-voice.pack and vicki-fx.pack by renaming them. Leave backups in place. Use .\Install.ps1 -Rollback with Darner closed to restore them. Existing INI files remain in place.
 
