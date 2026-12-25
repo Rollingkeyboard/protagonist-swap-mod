@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstring>
 #include <vector>
+#include <atomic>
 namespace pickup {
 using Time=ULONGLONG;
 using Piece=VhWornKey;
@@ -94,8 +95,39 @@ void scan(Ped player,Vector3 here,Time now){
  drops.erase(std::remove_if(drops.begin(),drops.end(),[&](const Drop& d){return now>=d.until;}),drops.end());
 }
 
+// ViceHook callbacks may run concurrently. No game calls, I/O or pointer
+// dereferences through native arguments here. Only count observed script calls.
+namespace speech {
+constexpr uint64_t ids[]={0xD72BDB9D71FB0122ULL,0x9C643B9A8D1B2E3BULL,
+ 0xBBC6A9186A260B43ULL,0x1CEEAF1D4D21C514ULL,0x907E26F2862D0F19ULL};
+static std::atomic<uint64_t> ownerA{},ownerB{};
+static std::atomic<unsigned> events[2][5]{},rejected[2]{},unmatched{};
+static decltype(&hudSubtitleCount) subtitles=nullptr;
+void observe(uint64_t id,const uint64_t* args,int n,const uint64_t* result){
+ for(int i=0;i<5;i++)if(id==ids[i]){
+  const int start=i==2?1:0;
+  if(!args||n<start+2){++unmatched;return;}
+  const int side=args[start]==ownerA.load()&&args[start+1]==ownerB.load()?0:1;
+  ++events[side][i];
+  if(i==0&&result&&uint32_t(result[0])==0)++rejected[side];
+  return;
+ }
+}
+void init(){
+ auto h=GetModuleHandleW(L"ViceHook.dll");
+ auto watch=reinterpret_cast<decltype(&nativeWatch)>(GetProcAddress(h,"nativeWatch"));
+ subtitles=reinterpret_cast<decltype(&hudSubtitleCount)>(GetProcAddress(h,"hudSubtitleCount"));
+ int mask=0;
+ if(watch)for(int i=0;i<5;i++)if(watch(ids[i],observe))mask|=1<<i;
+ char msg[110];
+ std::snprintf(msg,sizeof msg,"Dialogue: watchMask=%02x subtitleCounter=%d",mask,subtitles!=nullptr);
+ integratedLog(msg);
+}
+unsigned count(int side,int i){return events[side][i].load();}
+}
 // Read only the two dialogue shortcuts. No input suppression or speech writes.
 void dialogueTick(Ped p,uint64_t id){
+ speech::ownerA.store(p.a);speech::ownerB.store(p.b);
  static auto readPad=reinterpret_cast<decltype(&getPadState)>(
     GetProcAddress(GetModuleHandleW(L"ViceHook.dll"),"getPadState"));
  if(!readPad)return;
@@ -109,9 +141,9 @@ void dialogueTick(Ped p,uint64_t id){
  static Ped owner{};
  const auto now=GetTickCount64();
  if(!press&&(!until||now<next))return;
- if(press){owner=p;until=now+6000;last=-1;}
+ if(press){owner=p;until=now+10000;last=-1;}
  if(owner!=p){until=0;return;}
- next=now+75;
+ next=now+50;
  static const bool any=nativeExists(0xA05C61368D6F8DCAULL);
  static const bool ambient=nativeExists(0x66F840526F8D374BULL);
  static const bool scripted=nativeExists(0x338F7B0B33655E72ULL);
@@ -123,16 +155,31 @@ void dialogueTick(Ped p,uint64_t id){
  int d=disabled?int(!!AUDIO::IS_AMBIENT_SPEECH_DISABLED(p)):-1;
  int flags=81+a+3*b+9*c+27*d;
  bool end=now>=until;
- if(!press&&!end&&last==flags)return;
+ static const bool haveLine=nativeExists(0x897996699400483DULL);
+ const unsigned line=haveLine?unsigned(AUDIO::_GET_LAST_PLAYED_SPEECH_FOR_PED(p)):0u;
+ const int subs=speech::subtitles?speech::subtitles():-1;
+ static unsigned priorLine=0,priorCount=0;
+ static int priorSubs=-1;
+ unsigned count=0;
+ for(int side=0;side<2;side++)for(int i=0;i<5;i++)count+=speech::count(side,i);
+ if(!press&&!end&&last==flags&&priorLine==line&&priorSubs==subs&&priorCount==count)return;
+ priorSubs=subs;priorLine=line;priorCount=count;
  last=flags;
  const char* event=press?(press==0x5000?"RT+A+X":press==0x1000?"RT+A":"RT+X"):end?"end":"state";
  char buf[220];
  std::snprintf(buf,sizeof buf,"Dialogue: %s model=%016llx any=%d ambient=%d scripted=%d disabled=%d voiceHash=%08x",
   event,(unsigned long long)id,a,b,c,d,name?unsigned(AUDIO::GET_AMBIENT_VOICE_NAME_HASH(p)):0u);
  integratedLog(buf);
+ char detail[320];
+ std::snprintf(detail,sizeof detail,
+  "Dialogue: lastSpeech=%08x subs=%d play/create/join/disable/stop/reject player=%u/%u/%u/%u/%u/%u other=%u/%u/%u/%u/%u/%u short=%u",
+  line,subs,speech::count(0,0),speech::count(0,1),speech::count(0,2),speech::count(0,3),speech::count(0,4),speech::rejected[0].load(),
+  speech::count(1,0),speech::count(1,1),speech::count(1,2),speech::count(1,3),speech::count(1,4),speech::rejected[1].load(),speech::unmatched.load());
+ integratedLog(detail);
  if(end)until=0;
 }
 void loop(){
+ speech::init();
  hatRef=nativeExists(0x625203BDE08EB185ULL);
  hatSwitch=nativeExists(0x109F8E3B535BA223ULL);
  const bool loot=nativeExists(0x1BAF6545A8D34CFDULL);
