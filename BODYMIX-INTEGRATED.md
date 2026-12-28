@@ -1,3 +1,14 @@
+# BodyMix Lite 2.7.8.9 — native temporary scene outfits
+
+The existing native wardrobe operates on the game's BASE plus its primary current named outfit. Previously, the full-outfit coverage guard and the kind-4 same-model preset fallback could reject deliberate native costumes with different coverage (for example, a bathing activity). This update uses the existing engine wardrobe registry, scene-ready actor/collection event, composer, streaming and DRESS routines. It adds no special clothing assets or custom shower script.
+
+- Existing compatible Mandy/Vicki native scene requests are passed to native DRESS when the primary scripted slot exactly matches or the completed native scene collection belongs to the actual player. Only if the request still contains Lucia's complete identity does the mod adapt it through the existing engine composer. Known target-body identity and approved Clean Body exclusions remain protected, as do current native BASE tattoo variants.
+- A different coverage is accepted only with native provenance: the current scripted slot's confirmed garment pairs or an exact actor-bound completed collection. No blanket relaxation for partial previews, ordinary outfit changes, missing components, unknown scene state, or NPCs. The constructed descriptor must have exact component readback and finish native streaming before selection.
+- The temporary scene cache is scoped to session, model, player, preset and native request. The usual personal look/preset restore remains suspended during an accepted scene request; the game controls the returning outfit, with a bounded suspension on the ready-only route. No direct registry, inventory, or save writes were introduced. Normal wardrobe and 2.7.8.8 Live Preset logic remain in place.
+- Inspect `BodyMix 2.7.8.9 Native Scene` log entries for the native slot/scene-ready source, composer result, guarded request, and resume. The available game-session log did not contain the actual shower event, so runtime verification of the shower route (including whether the current game uses these known native entry points) remains pending on both runners.
+
+## Previous release
+
 # BodyMix Lite 2.7.8.8 — native live preset selection
 
 An incremental fix on the 3.1.1 integration. In a 2.7.8.7 Darner session the game explicitly refused the raw Vicki outfit 5 and 7 DRESS calls, even though their selected indices changed. Model identity verification alone did not certify the outfit.

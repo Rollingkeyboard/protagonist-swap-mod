@@ -124,6 +124,13 @@ pub struct SlotState {
     pub pieces: Option<Pieces>,
 }
 
+/// Primary native current outfit, verified against the same live registry record.
+pub fn current_primary(id:u32)->Option<u32>{
+    let rec=record(id)?;
+    let name=mem::u32(rec+0x20)?;
+    (name!=0&&record(id)==Some(rec)&&mem::u32(rec+0x20)==Some(name)).then_some(name)
+}
+
 /// The two current names and the slots of character `id` (memory reads only).
 pub fn slots(id: u32) -> Option<([u32; 2], Vec<SlotState>)> {
     let rec = record(id)?;

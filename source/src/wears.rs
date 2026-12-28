@@ -907,6 +907,9 @@ impl Lead {
             // Native kind 1 is an incremental item (including pickup, tattoo, etc).
             // A normal NPC of the same model is never a reason to replace its outfit.
             if kind==1{return None}
+            if matches!(kind,3|4) {
+                if let Some(p)=scene_wardrobe::keep_native_scene(self,appearance,personal){return (p!=appearance).then_some(p)}
+            }
             if kind==4 && filed as usize==self.filed.load(Relaxed){
                 if personal.is_some(){return scene_wardrobe::masked_preset(self,look,personal,true)}
                 return None
@@ -929,6 +932,7 @@ impl Lead {
                 // the incoming request itself must contain a recognised body/outfit.
                 if ped!=0 && ped==local_player(){
                     if let Some(p)=scene_wardrobe::native_replacement(self,appearance,&parts,personal){return (p!=appearance).then_some(p)}
+                    scene_wardrobe::report_unconfirmed_scene(self,appearance,&parts,personal);
                     native_wardrobe::report_unfit(self,appearance,&parts);
                     // Unknown/invalid player requests use the old safe guard, not arbitrary NPC edits.
                 } else if scripted_activity()!=Some(true) && wardrobe_target(ped,local_player(),wrapper).is_none(){return None}
@@ -2392,6 +2396,7 @@ unsafe extern "C" fn tick(_regs: *mut Regs) {
     if IN_TICK.swap(true, Relaxed) {
         return;
     }
+    scene_wardrobe::refresh_native_scene();
     for lead in &LEADS {
         // The base skin, made a moment ago and not taken in that frame: asked again, every
         // tenth frame, until it is taken or the count runs out.
@@ -3887,5 +3892,5 @@ pub(crate) fn motion_target()->u64{
 }
 pub(crate) fn live_target() -> u64 {
     let key=selected_body();
-    if key!=0 && scripted_activity()==Some(false) {key}else{0}
+    if key!=0 && scripted_activity()==Some(false) && !scene_wardrobe::special_active() {key}else{0}
 }
