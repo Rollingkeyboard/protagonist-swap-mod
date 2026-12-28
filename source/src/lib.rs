@@ -1,7 +1,7 @@
 //! The Protagonist Swap mod, a standalone DLL (grown out of the Vicky mod): it loads into the
 //! runtime (Darner, larp/CNF or VODKA), finds the game's image in memory, places its hooks ("a lead
 //! wears", `wears`), reads its settings from `protagonist-swap.ini` (`settings`), and has a
-//! menu on F7 (`ui`, with `iat` hiding its keys from the game while it is open, `grid` for the
+//! menu on the configured key (`ui`, with `iat` hiding its keys from the game while it is open, `grid` for the
 //! picker's layout, and `pics`, `ttdb` and `bc7` for the characters' pictures). `datapatch`
 //! (the Vicky mod's two outfit-data changes in memory) is kept but not used.
 //!
@@ -198,7 +198,7 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
     let kind = host_kind(&host);
     let has_ntreadfile = kind.is_some_and(voice::select_reader);
     let voice_why_not: Option<String> = match kind {
-        None => Some(format!("host exe {} is not vodka.exe, larp*.exe or darner*.exe", host.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned()))),
+        None => Some(format!("host exe {} is not vodka.exe, larp*.exe, darner*.exe or hustler*.exe", host.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned()))),
         Some("vodka") if AS_PROXY => Some("vodka.exe with this DLL as winmm.dll (VODKA: use its mods folder)".to_string()),
         Some(_) if !has_ntreadfile => Some("no supported voice reader imports ntdll!NtReadFile".to_string()),
         Some(_) => None,
@@ -357,7 +357,7 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
         } else if !hook::wrote_any() {
             log("no copy of the game took the hooks within five minutes: the mod stays off");
         }
-        // Swap gate remains off until hook installation succeeds.
+        settings::set_swap_failed();
         if !found_any {
             return 0;
         }
@@ -367,7 +367,7 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
     // memory took over a minute and changed only copies the game does not dress her from (seen
     // on 2026-12-05); look 14's plain skin comes as its own look 15, by the game's composer, in
     // a later version.
-    // The menu (F7), with the menu's keys hidden from the game while it is open.
+    // The menu (configured key), with the menu's keys hidden from the game while it is open.
     if installed {
         log(&iat::install());
         #[cfg(all(feature="bodymix",not(test)))]

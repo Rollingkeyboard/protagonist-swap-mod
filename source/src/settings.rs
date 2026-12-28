@@ -121,12 +121,61 @@ pub fn native_locomotion()->bool{NATIVE_LOCOMOTION.load(Relaxed)}
 static MOVES: [AtomicU8; LEADS] = [AtomicU8::new(0), AtomicU8::new(0)];
 
 /// Alpha 2.2: the key that opens and closes the menu (`menu_key` in the file: F1 to F12, or a
-/// Windows virtual-key code like 0x77). F7 unless the file says otherwise.
-const DEFAULT_MENU_KEY: u16 = 0x22; // PageDown
+/// Windows virtual-key code like 0x77). Page Up unless the file says otherwise.
 static MENU_KEY: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(DEFAULT_MENU_KEY);
+
+/// 3.1.1: the menu key when the file names none. It was F5 up to 3.1, but F5 is also the on-foot
+/// key of VODKA and Hustler, so one press did both. Page Up is free in both (Insert is ViceHook's plugin reload and OptiScaler's overlay key).
+#[cfg(not(feature = "bodymix"))]
+pub const DEFAULT_MENU_KEY: u16 = 0x21; // PageUp
+#[cfg(feature = "bodymix")]
+pub const DEFAULT_MENU_KEY: u16 = 0x22; // PageDown (BodyMix)
+
+/// The old default. A file that says "menu_key = F5" and has no `menu_key_migrated` line was
+/// written by 3.1 or earlier, where F5 was only ever the default, so it is moved to the new
+/// default once, and the file is written again with the line. After that F5 is a key like any
+/// other: a user who wants it back can pick it or write it in.
+const OLD_MENU_KEY: u16 = 0x74;
+
+/// Whether the file has been written by 3.1.1 or later (its `menu_key_migrated = yes` line, read
+/// or written), so that F5 in it was the user's own choice.
+static MENU_KEY_MIGRATED: AtomicBool = AtomicBool::new(false);
+
+/// Whether "menu_key = F5" has been read as Page Up and said in the log (once while the game runs).
+static MENU_KEY_MOVED_SAID: AtomicBool = AtomicBool::new(false);
+
+/// Whether the menu should still say that its key moved from F5 to Page Up (until it is closed).
+static MENU_KEY_NOTICE: AtomicBool = AtomicBool::new(false);
 
 pub fn menu_key() -> u16 {
     MENU_KEY.load(Relaxed)
+}
+
+/// Whether the menu should still say that its key moved from F5 to Page Up.
+pub fn menu_key_notice() -> bool {
+    MENU_KEY_NOTICE.load(Relaxed)
+}
+
+/// The notice has been shown in a menu that was then closed, or a key was picked: no more of it.
+pub fn menu_key_notice_seen() {
+    MENU_KEY_NOTICE.store(false, Relaxed);
+}
+
+/// The menu key from the file's `menu_key` line, and whether it was moved from F5 just now (the
+/// file must then be written again). F5 in a file not yet `migrated` (the old default) becomes
+/// Page Up, with one line in the log and the menu's notice; a key it does not know is the default.
+fn menu_key_from_file(v: &str, migrated: bool) -> (u16, bool) {
+    match parse_menu_key(v) {
+        Some(OLD_MENU_KEY) if !migrated => {
+            if !MENU_KEY_MOVED_SAID.swap(true, Relaxed) {
+                MENU_KEY_NOTICE.store(true, Relaxed);
+                crate::log(&format!("settings: the menu key is now {} (F5 is also the on-foot key on VODKA and Hustler); press it to open the menu and change it under Menu key", key_name(DEFAULT_MENU_KEY)));
+            }
+            (DEFAULT_MENU_KEY, true)
+        }
+        Some(k) => (k, false),
+        None => (DEFAULT_MENU_KEY, false),
+    }
 }
 
 /// Named keys besides F1-F12, A-Z, 0-9 and Numpad0-9.
@@ -155,6 +204,12 @@ pub fn key_allowed(k: u16) -> bool {
     (0x08..=0xFE).contains(&k) && !matches!(k, 0x0D | 0x1B | 0x25..=0x28 | 0x10..=0x12 | 0xA0..=0xA5 | 0x5B | 0x5C)
 }
 
+/// Whether a key may be picked in the menu as its key: an allowed key, but not F5 until the file
+/// has its `menu_key_migrated` line, as it would be read back as Page Up (see [`OLD_MENU_KEY`]).
+pub fn key_choosable(k: u16) -> bool {
+    key_allowed(k) && (k != OLD_MENU_KEY || MENU_KEY_MIGRATED.load(Relaxed))
+}
+
 /// The game's folder, from the file's `game_dir` line: where the characters' pictures are read
 /// from (`pics`) when the runtime does not say where the game is. Empty: not given.
 static GAME_DIR: Mutex<String> = Mutex::new(String::new());
@@ -175,11 +230,12 @@ fn parse_menu_key(v: &str) -> Option<u16> {
 
 /// Sets the menu key (from the menu's "Menu key" row) and writes the file.
 pub fn set_menu_key(k: u16) {
-    if !key_allowed(k) {
+    if !key_choosable(k) {
         return;
     }
     let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
     MENU_KEY.store(k, Relaxed);
+    menu_key_notice_seen();
     save();
 }
 
@@ -215,7 +271,7 @@ pub fn set_moves(lead: usize, moves: u8) {
 }
 
 /// Instant wardrobe (alpha 2.4 test): what the mod does to the game's outfit registry right after
-/// a character switch in F5, so that the wardrobe, the shops and body armour work without a save
+/// a character switch in the menu, so that the wardrobe, the shops and body armour work without a save
 /// and load. See `wears::Lead::switched`.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Instant {
@@ -364,6 +420,9 @@ pub fn voice() -> bool {
 /// Whether the swap's own hooks went in ([`set_swap_active`]). If they never do, Lucia is shown
 /// as herself, so she must not speak as Vicki either.
 static SWAP_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Whether the swap gave up placing its hooks ([`set_swap_failed`]). Until then an OFF gate only
+/// means the hooks are not in yet.
+static SWAP_FAILED: AtomicBool = AtomicBool::new(false);
 
 /// Works the gate out from the current settings, hands it to the voice's hooks (one atomic,
 /// read on every read) and logs it when it changed (also in vicki-voice.log). Called after every
@@ -376,7 +435,7 @@ fn update_voice_gate() {
         let line = format!(
             "Voice {} gate {}: swap hooks {}, enabled {}, mod {}, Lucia as {}", voice_label(),
             match route { 2 => "Vicki requested", 3 => "Mandy requested", _ => "OFF (Lucia)" },
-            if swap { "in" } else { "NOT in" },
+            if swap { "in" } else if SWAP_FAILED.load(Relaxed) { "NOT in (placing them failed)" } else { "not in yet" },
             if voice() { "on" } else { "off" },
             if restore() { "off" } else { "on" },
             character(0).id
@@ -425,7 +484,7 @@ pub fn swap_places() -> bool {
 
 const HEAD: &str = "\
 ; The Protagonist Swap mod (standalone DLL). Read again while the game runs.
-; F7 in the game opens the menu, where all of these are set; its changes are written here.
+; The menu key in the game (menu_key below, PageUp by default, PageDown with BodyMix) opens the menu, where all of these are set; its changes are written here.
 ; mod: on, or off (both leads as the game has them).
 ; vicki_voice: on (the default) or off: master switch for voice packs; lines already loaded may keep the old voice until a load.
 ; lucia: lucia (herself), or a character's id as the menu lists them (vicki, mandy, baelux, roxy, raul, mia, kat, ...).   lucia_look: that character's outfit, from 0.
@@ -437,7 +496,8 @@ const HEAD: &str = "\
 ; lucia_moves, jason_moves: whose fighting moves the lead gets: own (the lead's), other (the other lead's) or theirs (the character's own); shows after a load.
 ; native_wardrobe: on (default): native Lucia wardrobe/save authority for Mandy/Vicki; off uses legacy BodyMix automatic restores. Restart after changing.
 ; native_locomotion: on (default) or off; private native walking, moods, wading and stairs for Mandy/Vicki with Lucia moves. Off reverts to Lucia movement.
-; menu_key: the key that opens and closes the menu (also set in the menu itself): F1 to F12, A to Z, 0 to 9, Numpad0 to Numpad9, Insert, Delete, Home, End, PageUp, PageDown, Pause, ScrollLock, Tab, or a Windows virtual-key code like 0x2D. PageDown by default.
+; menu_key: the key that opens and closes the menu (also set in the menu itself): F1 to F12, A to Z, 0 to 9, Numpad0 to Numpad9, Insert, Delete, Home, End, PageUp, PageDown, Pause, ScrollLock, Tab, or a Windows virtual-key code like 0x2D. PageUp by default, PageDown with BodyMix; legacy F5 migrates once.
+; menu_key_migrated: kept by the mod (yes: F5 was explicitly chosen after migration).
 ; game_dir: the folder of your game (the one with game_scarlett_master.exe), only needed if the menu shows no pictures of the characters; read when the menu is first opened.
 ; characters_own_body: off, or on (VERY EXPERIMENTAL: Lucia and Jason are built from the character's own model; Mandy and Vicki support Live Wardrobe, swap places is not used, and scenes with the partner may break; shows after a load).
 ; lucia_recent, jason_recent: the characters last picked, kept by the mod for the picker.
@@ -455,7 +515,7 @@ fn text_now() -> String {
     let mode = voice_label().to_ascii_lowercase();
     let head: String = HEAD.lines().map(|l| format!("{l}\r\n")).collect();
     format!(
-        "{head}mod = {}\r\nvicki_voice = {}\r\nlucia = {}\r\nlucia_look = {}\r\nwardrobe = {}\r\njason = {}\r\njason_look = {}\r\njason_wardrobe = {}\r\nswap_places = {}\r\nlucia_was_swapped = {}\r\njason_was_swapped = {}\r\nlucia_moves = {}\r\njason_moves = {}\r\nmenu_key = {}\r\ncharacters_own_body = {}\r\nnative_locomotion = {}\r\nnative_wardrobe = {}\r\ngame_dir = {}\r\nlend_extra = {}\r\nlucia_recent = {}\r\njason_recent = {}\r\ninstant_wardrobe = {}\r\nwardrobe_profiles = {}\r\nprofile_dress = {}\r\nvoice_mode = {mode}\r\n",
+        "{head}mod = {}\r\nvicki_voice = {}\r\nlucia = {}\r\nlucia_look = {}\r\nwardrobe = {}\r\njason = {}\r\njason_look = {}\r\njason_wardrobe = {}\r\nswap_places = {}\r\nlucia_was_swapped = {}\r\njason_was_swapped = {}\r\nlucia_moves = {}\r\njason_moves = {}\r\nmenu_key = {}\r\nmenu_key_migrated = yes\r\ncharacters_own_body = {}\r\nnative_locomotion = {}\r\nnative_wardrobe = {}\r\ngame_dir = {}\r\nlend_extra = {}\r\nlucia_recent = {}\r\njason_recent = {}\r\ninstant_wardrobe = {}\r\nwardrobe_profiles = {}\r\nprofile_dress = {}\r\nvoice_mode = {mode}\r\n",
         if restore() { "off" } else { "on" },
         if voice() { "on" } else { "off" },
         character(0).id,
@@ -544,7 +604,11 @@ pub fn reload() -> Option<String> {
     };
     KNOWN.store(true, Relaxed);
     let before = summary();
-    apply(&text);
+    // F5 moved to Page Up (a file from 3.1 or earlier): written back at once, with the
+    // menu_key_migrated line, so the move happens only once.
+    if apply(&text) {
+        save();
+    }
     // A file of an earlier version, or one written by hand, with a character for Lucia: she has
     // played as someone else. Kept in the file from here on.
     for lead in 0..LEADS {
@@ -557,8 +621,12 @@ pub fn reload() -> Option<String> {
     (after != before).then_some(after)
 }
 
-/// The file's keys into the settings (keys it does not know are left alone).
-fn apply(text: &str) {
+/// The file's keys into the settings (keys it does not know are left alone). Returns whether the
+/// menu key was moved from F5 just now, so the file must be written again.
+fn apply(text: &str) -> bool {
+    // The menu key is worked out after every line is read, as menu_key_migrated may come later.
+    let mut menu_key: Option<String> = None;
+    let mut migrated = MENU_KEY_MIGRATED.load(Relaxed);
     for line in text.lines() {
         // A path is taken as it is written: a folder's name may hold a semicolon.
         if let Some((_, v)) = line.split_once('=').filter(|l| l.0.trim().eq_ignore_ascii_case("game_dir")) {
@@ -596,7 +664,8 @@ fn apply(text: &str) {
                     *e = list;
                 }
             }
-            "menu_key" => MENU_KEY.store(parse_menu_key(&v).unwrap_or(DEFAULT_MENU_KEY), Relaxed),
+            "menu_key" => menu_key = Some(v),
+            "menu_key_migrated" => migrated |= matches!(v.as_str(), "yes" | "on" | "1"),
             "instant_wardrobe" => INSTANT.store(
                 match parse_instant(&v).unwrap_or(Instant::Off) {
                     Instant::Off => 0,
@@ -665,6 +734,13 @@ fn apply(text: &str) {
             _ => {}
         }
     }
+    if migrated {
+        MENU_KEY_MIGRATED.store(true, Relaxed);
+    }
+    let Some(v) = menu_key else { return false };
+    let (k, moved) = menu_key_from_file(&v, migrated);
+    MENU_KEY.store(k, Relaxed);
+    moved
 }
 
 /// The menu's changes: applied at once and written to the file, so the next start keeps them.
@@ -737,6 +813,15 @@ pub fn set_swap_active() {
     update_voice_gate();
 }
 
+/// PRIVATE build: the swap gave up placing its hooks. The gate stays shut; its line is logged
+/// once more so that it now says the hooks failed rather than "not in yet".
+pub fn set_swap_failed() {
+    let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
+    SWAP_FAILED.store(true, Relaxed);
+    VOICE_LOGGED.store(2, Relaxed);
+    update_voice_gate();
+}
+
 /// PRIVATE build: Vicki's voice on or off.
 pub fn set_voice(on: bool) {
     let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
@@ -754,8 +839,9 @@ fn save() {
         return;
     }
     let tmp = path.with_extension("ini.new");
-    if std::fs::write(&tmp, text_now()).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
+    // The file now has its menu_key_migrated line: F5 in it from here on is the user's own.
+    if std::fs::write(&tmp, text_now()).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+        MENU_KEY_MIGRATED.store(true, Relaxed);
     }
 }
 
@@ -763,9 +849,13 @@ fn save() {
 mod tests {
     use super::*;
 
+    /// The two tests that move F5 to Page Up share the "said once" flags: one at a time.
+    static F5_TESTS: Mutex<()> = Mutex::new(());
+
     #[test]
     fn the_game_folder_is_read_as_written_and_kept() {
-        assert_eq!(key_name(DEFAULT_MENU_KEY), "PageDown");
+        let _one = F5_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(key_name(DEFAULT_MENU_KEY), if cfg!(feature="bodymix") { "PageDown" } else { "PageUp" });
         assert_eq!(parse_menu_key("F5"), Some(0x74));
         let dir = std::env::temp_dir().join(format!("pswap-test-{}-ini", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -779,13 +869,34 @@ mod tests {
         set_menu_key(0x76);
         assert!(ini.is_dir() && !ini.with_extension("ini.new").exists());
         std::fs::remove_dir(&ini).unwrap();
+        // A file of 3.1 with its default F5: read as Page Up, and written back at once with
+        // menu_key_migrated, so the move is made only once. Before that, F5 cannot be picked.
+        MENU_KEY_MIGRATED.store(false, Relaxed);
+        MENU_KEY_MOVED_SAID.store(false, Relaxed);
+        assert!(!key_choosable(0x74));
+        std::fs::write(&ini, "mod = on\r\nmenu_key = F5 ; the old default\r\n").unwrap();
+        reload();
+        assert_eq!(menu_key_name(), key_name(DEFAULT_MENU_KEY));
+        assert!(menu_key_notice());
+        let written = std::fs::read_to_string(&ini).unwrap();
+        assert!(written.contains(&format!("\r\nmenu_key = {}\r\nmenu_key_migrated = yes\r\n", key_name(DEFAULT_MENU_KEY))), "{written}");
+        reload();
+        assert_eq!(menu_key_name(), key_name(DEFAULT_MENU_KEY));
+        // From then on F5 is a key like any other: picked in the menu, or written by hand.
+        assert!(key_choosable(0x74));
+        set_menu_key(0x74);
+        assert_eq!(menu_key_name(), "F5");
+        assert!(!menu_key_notice());
+        std::fs::write(&ini, "menu_key = F5\r\nmenu_key_migrated = yes\r\n").unwrap();
+        reload();
+        assert_eq!(menu_key_name(), "F5");
         // A file of the version before, with the line added by hand.
         std::fs::write(&ini, "mod = on\r\n; game_dir = no\r\ngame_dir = \"C:\\My Games; Old\\GTA\"\r\nmenu_key = F8\r\n").unwrap();
         reload();
         assert_eq!(game_dir(), "C:\\My Games; Old\\GTA");
         assert_eq!(menu_key_name(), "F8");
         // The menu writes the file anew: the line stays.
-        set_menu_key(0x74);
+        set_menu_key(DEFAULT_MENU_KEY);
         assert!(std::fs::read_to_string(&ini).unwrap().contains("\r\ngame_dir = C:\\My Games; Old\\GTA\r\n"));
         reload();
         assert_eq!(game_dir(), "C:\\My Games; Old\\GTA");
@@ -804,7 +915,34 @@ mod tests {
         assert_eq!(game_dir(), format!("D:\\{expected}\\GTA"));
         assert_eq!((menu_key_name().as_str(), swap_places()), ("F9", true));
         PLACES.store(false, Relaxed);
-        MENU_KEY.store(0x74, Relaxed);
+        MENU_KEY.store(DEFAULT_MENU_KEY, Relaxed);
+    }
+
+    #[test]
+    fn the_old_default_f5_is_read_as_new_default() {
+        let _one = F5_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        MENU_KEY_MOVED_SAID.store(false, Relaxed);
+        assert_eq!(key_name(DEFAULT_MENU_KEY), if cfg!(feature="bodymix") { "PageDown" } else { "PageUp" });
+        // F5 as 3.1 wrote it, in any case, or as its code: the new default, and moved now. The
+        // notice is set by the first one only (said once while the game runs).
+        assert_eq!(menu_key_from_file("f5", false), (DEFAULT_MENU_KEY, true));
+        assert!(menu_key_notice());
+        menu_key_notice_seen();
+        assert_eq!(menu_key_from_file("F5", false), (DEFAULT_MENU_KEY, true));
+        assert_eq!(menu_key_from_file("0x74", false), (DEFAULT_MENU_KEY, true));
+        assert!(!menu_key_notice());
+        // In a file written by 3.1.1 or later, F5 is the user's own choice.
+        assert_eq!(menu_key_from_file("F5", true), (0x74, false));
+        // Any other key is kept as chosen; a key it does not know is the default.
+        assert_eq!(menu_key_from_file("f8", false), (0x77, false));
+        assert_eq!(menu_key_from_file("F9", true), (0x78, false));
+        assert_eq!(menu_key_from_file("nonsense", false), (DEFAULT_MENU_KEY, false));
+        // PageUp as the file has it (written by key_name) reads back as PageUp.
+        assert_eq!(menu_key_from_file(&key_name(DEFAULT_MENU_KEY), false), (DEFAULT_MENU_KEY, false));
+        assert_eq!(menu_key_from_file("pageup", false), (0x21, false));
+        assert_eq!(menu_key_from_file("pagedown", false), (0x22, false));
+        assert_eq!(menu_key_from_file("insert", false), (0x2D, false));
+        assert!(key_choosable(0x21) && key_choosable(0x2D) && key_choosable(0x77));
     }
 
     #[test]

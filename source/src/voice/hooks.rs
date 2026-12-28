@@ -668,6 +668,100 @@ unsafe fn h1_after(ctx: &Ctx, h: HANDLE, buf: *mut u8, len: u32, nread: *mut u32
     // already been signalled): finish() checks the handle's mode on a hit.
     finish(ctx, 1, s, h, buf, len as u64, o, n.min(len as u64), id, true, false);
 }
+// ---- Hustler: hustler_game.dll's ReadFile + GetOverlappedResult ----------------------------
+//
+// Under Hustler the game's files are read by hustler_game.dll (crates/hustler-pc/src/system/
+// files.rs `some`): ReadFile on a handle opened with FILE_FLAG_OVERLAPPED and an OVERLAPPED with
+// its own event, then at once GetOverlappedResult(.., wait = TRUE) on the same thread. Nothing
+// else uses the buffer before that wait returns, so the bytes may be spliced right there. H5
+// notes each pending ReadFile on its thread; H6 finishes it when the wait says it landed. A read
+// that completes inside ReadFile itself is finished by H5 (the caller still waits afterwards).
+
+type GetOverlappedResultFn = unsafe extern "system" fn(HANDLE, *const OVERLAPPED, *mut u32, BOOL) -> BOOL;
+static REAL_H5: AtomicUsize = AtomicUsize::new(0);
+static REAL_H6: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// The pending read on this thread: handle, buffer, length asked for, OVERLAPPED, offset.
+    static PENDING: Cell<[usize; 5]> = const { Cell::new([0; 5]) };
+}
+
+unsafe extern "system" fn h5(h: HANDLE, buf: *mut u8, len: u32, nread: *mut u32, ov: *mut OVERLAPPED) -> BOOL {
+    let real: ReadFileFn = std::mem::transmute(REAL_H5.load(Acquire));
+    let r = real(h, buf, len, nread, ov);
+    if ov.is_null() {
+        return r;
+    }
+    let le = GetLastError();
+    let Some(ctx) = (if crate::voice::gate_on() { crate::voice::ctx().filter(|c| c.pack.is_some() || c.cfg.log_reads) } else { None }) else {
+        return r;
+    };
+    let off = (*ov).Anonymous.Anonymous;
+    let o = (off.OffsetHigh as u64) << 32 | off.Offset as u64;
+    if r == 0 && le == ERROR_IO_PENDING {
+        PENDING.with(|c| c.set([h as usize, buf as usize, len as usize, ov as usize, o as usize]));
+    } else if r != 0 {
+        stats::H1.calls.fetch_add(1, Relaxed);
+        let n = if nread.is_null() { (*ov).InternalHigh as u64 } else { *nread as u64 };
+        if n > 0 {
+            finish(ctx, 1, &stats::H1, h, buf, len as u64, o, n.min(len as u64), None, false, false);
+        }
+    }
+    SetLastError(le);
+    r
+}
+
+unsafe extern "system" fn h6(h: HANDLE, ov: *const OVERLAPPED, n: *mut u32, wait: BOOL) -> BOOL {
+    let real: GetOverlappedResultFn = std::mem::transmute(REAL_H6.load(Acquire));
+    let r = real(h, ov, n, wait);
+    let le = GetLastError();
+    let p = PENDING.with(|c| c.get());
+    if p[0] != 0 && p[0] == h as usize && p[3] == ov as usize {
+        PENDING.with(|c| c.set([0; 5]));
+        if r != 0 && !n.is_null() && *n > 0 {
+            if let Some(ctx) = (if crate::voice::gate_on() { crate::voice::ctx().filter(|c| c.pack.is_some() || c.cfg.log_reads) } else { None }) {
+                stats::H1.calls.fetch_add(1, Relaxed);
+                let got = (*n as u64).min(p[2] as u64);
+                finish(ctx, 1, &stats::H1, h, p[1] as *mut u8, p[2] as u64, p[4] as u64, got, None, false, false);
+            }
+        }
+    }
+    SetLastError(le);
+    r
+}
+
+/// Under Hustler (hustler_game.dll loaded): H5 and H6 in hustler_game.dll's imports. Returns
+/// false where there is no Hustler, so the caller goes on as on the other hosts.
+pub fn install_hustler_reads() -> bool {
+    let w: Vec<u16> = "hustler_game.dll\0".encode_utf16().collect();
+    let base = unsafe { GetModuleHandleW(w.as_ptr()) } as usize;
+    if base == 0 {
+        return false;
+    }
+    for (name, ours, real) in [
+        ("ReadFile", h5 as *const () as usize, &REAL_H5),
+        ("GetOverlappedResult", h6 as *const () as usize, &REAL_H6),
+    ] {
+        let Some(slot) = win::import_slot(base, "kernel32.dll", name) else {
+            logring::text(format!("HOOK Hustler {name} FAIL import slot not found in hustler_game.dll"));
+            continue;
+        };
+        let Some(before) = read_slot(slot) else {
+            logring::text(format!("HOOK Hustler {name} FAIL slot 0x{slot:x} unreadable"));
+            continue;
+        };
+        real.store(before, SeqCst);
+        let ok = unsafe { swap_slot(slot, before, ours) };
+        logring::text(format!(
+            "HOOK Hustler {name} slot 0x{slot:x} (hustler_game+0x{:x}) before 0x{before:x} ({}) after 0x{ours:x} {}",
+            slot - base,
+            self_ref(before),
+            if ok { "ok" } else { "FAILED" }
+        ));
+    }
+    true
+}
+
 // ---- H4: the game's XApuEnqueueCommand (log only) ------------------------------------------
 
 unsafe extern "system" fn h4(a0: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize, a7: usize) -> usize {
@@ -994,7 +1088,7 @@ pub fn watchdog_lines() -> Vec<String> {
 /// H1 and H4: waits for VODKA to fill each slot with a pointer into vodka.exe, waits a little
 /// more for its title hooks, swaps, then watches the slots for good.
 pub fn slot_thread(cfg: &'static crate::voice::ini::Cfg, game: usize, found_at: Instant) {
-    let host = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
+    let host = crate::import_host();
     let Some((vlo, vhi)) = win::image_range(host) else {
         logring::text("HOOK H1/H4 FAIL: the host exe's image size unreadable");
         return;

@@ -1,7 +1,8 @@
-//! The mod's menu: F5 (or RB + D-pad Right on an Xbox pad) opens and closes it. It is a small
-//! window of its own laid over the game window (topmost, never focused, mouse passes through),
-//! drawn with plain Windows drawing, so it is the same on every runtime and never touches the
-//! game's picture. Every change applies at once and is written to protagonist-swap.ini.
+//! The mod's menu: the menu key, Page Up by default (or RB + D-pad Right on an Xbox pad), opens and
+//! closes it. It is a small window of its own laid over the game window (topmost, never focused,
+//! mouse passes through), drawn with plain Windows drawing, so it is the same on every runtime and
+//! never touches the game's picture. Every change applies at once and is written to
+//! protagonist-swap.ini.
 //!
 //! Since alpha 1.5 it has two screens. The main one has a card for each lead: who they play as
 //! with that character's picture, and under it their outfit and the wardrobe switch; a third card
@@ -95,6 +96,8 @@ const SECOND: u32 = rgb(0xA1, 0xA1, 0xA6);
 const MUTED: u32 = rgb(0x85, 0x85, 0x8B);
 const ACCENT: u32 = rgb(0xE0, 0x38, 0x7F);
 const CAUTION: u32 = rgb(0xD9, 0xA0, 0x5B);
+/// The warning about another copy of the mod.
+const ALERT: u32 = rgb(0xF2, 0x5C, 0x5C);
 
 // The measures, from the mock-up. Those of the picker's grid are in `grid`.
 const WIDTH: i32 = 400;
@@ -114,6 +117,9 @@ const PICK_TOP: i32 = HEAD_H + 12 + 36 + 4;
 const PICK_HEIGHT: i32 = PICK_TOP + grid::VIEW_H + 72 + 48;
 /// The tallest the window may get. With both cards open it is 660, the picker 592.
 const MOST_HEIGHT: i32 = 720;
+/// The warning about another copy of the mod, under the title: up to three lines of 17 px.
+const WARN_LINES: usize = 3;
+const WARN_LINE_H: i32 = 17;
 
 const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     r as u32 | (g as u32) << 8 | (b as u32) << 16
@@ -170,7 +176,7 @@ fn items() -> Vec<Item> {
 fn layout() -> (Vec<(Item, RECT)>, Vec<RECT>, i32) {
     let (mut places, mut cards) = (Vec::new(), Vec::new());
     let item = |y: i32, h: i32| RECT { left: ITEM_X, top: y, right: ITEM_X + ITEM_W, bottom: y + h };
-    let mut y = HEAD_H + 8;
+    let mut y = HEAD_H + 8 + warn_height();
     let mut card = |rows: Vec<(Item, i32)>, y: &mut i32| {
         let top = *y;
         *y += 4;
@@ -189,6 +195,37 @@ fn layout() -> (Vec<(Item, RECT)>, Vec<RECT>, i32) {
     }
     card(vec![(Item::Places, ROW_H), (Item::Mod, ROW_H), (Item::MenuKey, ROW_H), (Item::OwnBody, ROW_H), (Item::LiveSwap, ROW_H), (Item::RestoreLook, ROW_H)], &mut y);
     (places, cards, y + FOOT_H)
+}
+
+/// The room the warning about another copy takes under the title (none without a warning).
+fn warn_height() -> i32 {
+    if crate::copies::warning().is_some() { WARN_LINES as i32 * WARN_LINE_H + 8 } else { 0 }
+}
+
+/// A text broken into at most `most` lines no wider than `room`, by `width`; a line ends after a
+/// space or a backslash when it can, so a path breaks between its folders. The last line keeps
+/// the rest (the drawing cuts it short with three dots).
+fn wrap(s: &str, room: i32, most: usize, width: &dyn Fn(&str) -> i32) -> Vec<String> {
+    let text = |c: &[char]| c.iter().collect::<String>();
+    let mut lines = Vec::new();
+    let mut rest: Vec<char> = s.chars().collect();
+    while !rest.is_empty() && lines.len() < most {
+        if lines.len() + 1 == most || width(&text(&rest)) <= room {
+            lines.push(text(&rest));
+            break;
+        }
+        let mut fit = 1;
+        while fit < rest.len() && width(&text(&rest[..fit + 1])) <= room {
+            fit += 1;
+        }
+        let cut = rest[..fit].iter().rposition(|&c| c == ' ' || c == '\\').map_or(fit, |i| i + 1);
+        lines.push(text(&rest[..cut]).trim_end().to_string());
+        rest.drain(..cut);
+        while rest.first() == Some(&' ') {
+            rest.remove(0);
+        }
+    }
+    lines
 }
 
 /// The window's height now: the main screen's, or the picker's.
@@ -328,12 +365,15 @@ fn item_help(item: Item) -> String {
         Item::LiveSwap => "Pick Mandy/Vicki, close menu and stand still on dry ground. Right: manual retry. Left: cancel.".into(),
         Item::OwnBody => "Own skeleton after loading. Mandy and Vicki support Live Wardrobe. Partner scenes may break.".into(),
         Item::Mod => if settings::restore() { "Lucia and Jason are as the game has them" } else { "On" }.into(),
-        Item::Voice => match settings::voice_label() {
+        Item::Voice => match crate::voice::separate_files() {
+            [] => match settings::voice_label() {
             "Lucia" => "Original Lucia dialogue",
             "Auto" => voice_help(settings::voice(), settings::restore(), settings::character(0).id),
             "Mandy" => voice_help(settings::voice(), settings::restore(), "mandy"),
             _ => voice_help(settings::voice(), settings::restore(), "vicki"),
         }.into(),
+            others => format!("Off: a separate voice mod is in the mods folder ({})", others.join(", ")).into(),
+        },
         Item::MenuKey => {
             if CAPTURE.load(Relaxed) {
                 if PAD.load(Relaxed) {
@@ -341,11 +381,18 @@ fn item_help(item: Item) -> String {
                 } else {
                     "Press the new key for this menu (Escape: keep the old one)".into()
                 }
+            } else if settings::menu_key_notice() {
+                "Moved from F5 (the on-foot key on VODKA and Hustler); Enter to change it".into()
             } else {
                 "The key that opens this menu; Enter to change it".into()
             }
         }
     }
+}
+
+/// The main screen's title, with the version, so a user can see which copy of the mod is running.
+fn menu_title() -> String {
+    format!("Protagonist Swap {}", crate::VERSION)
 }
 
 /// Show when a voice pack is unavailable instead of promising a replacement.
@@ -808,10 +855,20 @@ impl Draw {
     fn main(&self) {
         let pad = PAD.load(Relaxed);
         let (places, cards, _) = layout();
+        let title = menu_title();
         if pad {
-            self.head("Protagonist Swap", &["RB", "\u{2192}"], "Close");
+            self.head(&title, &["RB", "\u{2192}"], "Close");
         } else {
-            self.head("Protagonist Swap", &[settings::menu_key_name().as_str()], "Close");
+            self.head(&title, &[settings::menu_key_name().as_str()], "Close");
+        }
+        // Another copy of the mod on disk: said in red under the title, until it is gone.
+        if let Some(warning) = crate::copies::warning() {
+            static LINES: OnceLock<Vec<String>> = OnceLock::new();
+            let lines = LINES.get_or_init(|| wrap(warning, WIDTH - 2 * EDGE, WARN_LINES, &|s| self.size(s, self.note).0));
+            for (n, line) in lines.iter().enumerate() {
+                let top = HEAD_H + 4 + n as i32 * WARN_LINE_H;
+                self.text(RECT { left: EDGE, top, right: WIDTH - EDGE, bottom: top + WARN_LINE_H }, At::Left, line, ALERT, self.note);
+            }
         }
         for card in &cards {
             self.round(*card, 10, CARD, None);
@@ -821,7 +878,14 @@ impl Draw {
             let here = n == at;
             let (name, value) = item_text(*item);
             let Item::Plays(lead) = *item else {
-                self.row(*r, name, if *item == Item::OwnBody { "very experimental" } else { "" }, &value, here);
+                // 3.1.1: a file that said F5 (the old default) is read as Page Up; said here until
+                // the menu is first closed.
+                let caution = match *item {
+                    Item::OwnBody => "very experimental",
+                    Item::MenuKey if settings::menu_key_notice() => "was F5",
+                    _ => "",
+                };
+                self.row(*r, name, caution, &value, here);
                 continue;
             };
             if here {
@@ -1142,7 +1206,7 @@ pub fn run() {
             }
         }
         let front = foreground_is_ours();
-        // The keyboard: edges of F5, the arrows and Enter (our own reads, not the hidden ones).
+        // The keyboard: edges of the menu key, the arrows and Enter (our own reads, not the hidden ones).
         let vks = [settings::menu_key(), VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN];
         let mut pressed = [false; 6];
         for (i, vk) in vks.iter().enumerate() {
@@ -1236,7 +1300,7 @@ pub fn run() {
                 if edge {
                     if vk == 0x1B {
                         cancel = true;
-                    } else if got.is_none() && settings::key_allowed(vk) {
+                    } else if got.is_none() && settings::key_choosable(vk) {
                         got = Some(vk);
                     }
                 }
@@ -1260,6 +1324,9 @@ pub fn run() {
                 pics::start();
                 crate::wears::portrait_probe("menu opened");
                 crate::log(&format!("BodyMix Lite 2.7.6: {} menu opened, lead={}, Live Model Swap={}", settings::menu_key_name(), settings::character(0).id, crate::live_swap::label()));
+            } else {
+                // The menu has been seen once with the note that its key moved from F5.
+                settings::menu_key_notice_seen();
             }
             PICK.store(0, Relaxed);
             dirty = true;
@@ -1416,5 +1483,22 @@ mod private_tests {
         assert_eq!(voice_help(true, true, "vicki"), "Only while the mod is on");
         assert!(voice_help(true, false, "vicki").starts_with("Vicki"));
         assert_eq!(voice_help(false, false, "vicki"), "Lucia's lines in her own voice");
+    }
+
+    #[test]
+    fn menu_title_names_the_version() {
+        assert_eq!(menu_title(), "Protagonist Swap 3.1.1");
+    }
+
+    #[test]
+    fn the_copy_warning_wraps_between_words_and_folders() {
+        // Every letter 1 wide, 20 to a line.
+        let width = |s: &str| s.chars().count() as i32;
+        let lines = wrap(r"Another copy: C:\VODKA\mods\old-swap.dll. Delete it.", 20, 3, &width);
+        assert_eq!(lines, [r"Another copy: C:\", r"VODKA\mods\", "old-swap.dll. Delete it."]);
+        assert_eq!(wrap("short", 20, 3, &width), ["short"]);
+        // A word with no place to break is broken where the line is full.
+        assert_eq!(wrap("abcdefghij", 4, 2, &width), ["abcd", "efghij"]);
+        assert_eq!(warn_height(), 0, "no warning without another copy");
     }
 }

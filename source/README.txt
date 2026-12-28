@@ -1,14 +1,14 @@
 # BodyMix Lite 2.7.8.7 — native wardrobe and Clean Body
 
-This cumulative update supersedes Lite 2.6.7 on this branch. The default menu key is PageDown (existing settings may override it). Darner Native and Larp More Better support remains in the source; runtime behavior can vary by runner and build. The optional Mandy and Vicki voice packs remain external and are not part of this source update.
+This upstream integration merges BodyMix Lite 2.7.8.7 with Protagonist Swap 3.1.1. The optional native bridge uses the `bodymix` feature. The default menu key is PageDown with the feature enabled, PageUp without it (existing settings may override either). Darner Native and Larp More Better support remains in the source; runtime behavior can vary by runner and build. The optional Mandy and Vicki voice packs remain external and are not part of this source update.
 
 - Native wardrobe follows the game's existing appearance and save mechanisms, with per-category preservation, mission-outfit handling, live model swap and compatibility safeguards. Live Model Swap is experimental; switch in free roam outside unsafe gameplay states.
 - Clean Body removes only validated original tattoo IDs for Mandy and Vicki. It never adds catalogue entries, changes inventory, or rewrites the save file directly. Purchased tattoos and unrelated appearance data are preserved.
-- Vicki: both original tattoo IDs are recognized from all 15 native presets. The native visual removal is independently verified; native BASE storage is subtract-only and requires exact STORE readback. In-game test on 2026-12-28 confirmed both original tattoos removed, visual readback remaining_originals=0, and BASE STORE readback removed=2 kept=25. Save/load and across-restart durability still require explicit follow-up testing.
+- Vicki: both original tattoo IDs are recognized from all 15 native presets. The native visual removal is independently verified; native BASE storage is subtract-only and requires exact STORE readback. In-game test of the pre-merge 2.7.8.7 build on 2026-12-28 confirmed both original tattoos removed, visual readback remaining_originals=0, and BASE STORE readback removed=2 kept=25. Save/load and across-restart durability still require explicit follow-up testing.
 - Mandy's existing BASE-first clean path remains intact.
-- Automated checks for this build: 127 Rust tests passed, 0 failed, 10 ignored; native clean-body, tattoo-probe, wardrobe and fixture checks passed.
+- Merged build validation: release compiles with and without `bodymix`; each Rust test run passed 137, failed 0, and ignored 10 archive/game-dependent tests. Six native C++ regression executables and four wardrobe fixtures passed. In-game validation of the merged build is pending.
 
-Build from source: use the Rust Windows x64 toolchain and `cargo build --release` in `source` (the native bridge also needs the compatible ViceHook SDK and C++ toolchain as described below). Install only the matching plugin and dependencies. Back up saves and the previous plugin before testing. No DLL, game files, voice packs, model weights, logs or personal saves are included in this update.
+Build from source: use the Windows x64 GNU Rust toolchain, MinGW-w64 C++17, and `VICEHOOK_SDK` pointing to ViceHook 0.29.2 SDK (containing `inc`); run `cargo build --release --features bodymix` in `source`. Install only the matching plugin and dependencies. Back up saves and the previous plugin before testing. No DLL, game files, voice packs, model weights, logs or personal saves are included in this update.
 
 ## Historical documentation
 

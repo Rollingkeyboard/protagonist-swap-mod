@@ -48,7 +48,7 @@ pub struct SavedSlot {
 pub struct Profile {
     /// "lucia" or "jason".
     pub lead: String,
-    /// The character's id as the F5 picker has it ("vicki", "lucia" for Lucia herself, ...).
+    /// The character's id as the menu's picker has it ("vicki", "lucia" for Lucia herself, ...).
     pub character: String,
     /// The two current outfit names (record `+0x20`, `+0x24`).
     pub current: [u32; 2],
