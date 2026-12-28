@@ -7,17 +7,20 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
 
 static REAL_ASYNC: AtomicUsize = AtomicUsize::new(0);
 static REAL_XINPUT: AtomicUsize = AtomicUsize::new(0);
+// Record physical RB edges in the runtime's own input path without logging or locking here.
+static RB_DOWN: AtomicUsize = AtomicUsize::new(0);
+static RB_PENDING: AtomicUsize = AtomicUsize::new(0);
+pub(crate) fn take_portrait_rb() -> bool { RB_PENDING.swap(0, Relaxed) != 0 }
 static REAL_RAW: AtomicUsize = AtomicUsize::new(0);
 
 /// The keys the menu uses; hidden from the game while it is open. While its picker is open a
 /// name is typed into its search, so every key is the menu's then (or typing "w" would walk).
 fn menu_key(vk: i32) -> bool {
-    // Arrows, Enter, and the menu key (F5 unless the settings say otherwise).
+    // Arrows, Enter, and the menu key (F7 unless the settings say otherwise).
     crate::ui::picking() || crate::ui::capturing() || matches!(vk, 0x25..=0x28 | 0x0D) || vk == i32::from(crate::settings::menu_key())
 }
 
@@ -35,6 +38,13 @@ unsafe extern "system" fn async_key_state(vk: i32) -> i16 {
 unsafe extern "system" fn xinput_get_state(user: u32, state: *mut u8) -> u32 {
     let real: unsafe extern "system" fn(u32, *mut u8) -> u32 = unsafe { std::mem::transmute(REAL_XINPUT.load(Relaxed)) };
     let mut r = unsafe { real(user, state) };
+    if user < 4 {
+        let bit = 1usize << user;
+        let down = r == 0 && !state.is_null() && unsafe { std::ptr::read_unaligned(state.add(4) as *const u16) } & 0x0200 != 0;
+        if down {
+            if RB_DOWN.fetch_or(bit, Relaxed) & bit == 0 { RB_PENDING.store(1, Relaxed); }
+        } else { RB_DOWN.fetch_and(!bit, Relaxed); }
+    }
     if r == 0 && !state.is_null() && crate::ui::is_open() {
         // XINPUT_STATE: dwPacketNumber (4), then XINPUT_GAMEPAD (12): all of it reads as idle.
         unsafe { std::ptr::write_bytes(state.add(4), 0, 12) };
@@ -212,7 +222,7 @@ unsafe extern "system" fn raw_input_data(input: *mut c_void, command: u32, data:
 
 /// Points the host exe's imports at ours. Returns how many were changed, for the log.
 pub fn install() -> String {
-    let base = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
+    let base = crate::import_host();
     let mut done = Vec::new();
     for (dll, name, ours, real) in [
         ("user32.dll", "GetAsyncKeyState", async_key_state as *const () as usize, &REAL_ASYNC),

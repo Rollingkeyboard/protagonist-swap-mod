@@ -76,13 +76,54 @@ inline bool contains(const Record& r,const VhWornKey& k){
  for(unsigned i=0;i<r.count;i++)if(!memcmp(&r.pieces[i],&k,sizeof k))return true;
  return false;
 }
+ // Only known outer-garment categories count; skin, underwear and accessories do not.
+ inline unsigned clothingCategory(uint32_t c){
+  switch(c){
+   case 0x1B3E549C:case 0xD0C4E8D3:case 0xC4F25EB5:
+   case 0xB7174333:case 0x2530336D:case 0x1D36A415:
+   case 0x3F50F104:case 0xCDC8E407:case 0xC18815D6:
+   case 0x690FFEE0:case 0x2CAA4535:case 0x332E92D8:
+   case 0x70D4BE6A:case 0x0818A780:case 0x7C3C43E7:
+   case 0xB82D0DBA:case 0xAD664D61:case 0x53D302D9:
+   case 0xE06D30CE:case 0xECE2D351:case 0x9DEBFCC2:
+   case 0x485EE834:case 0x52B16A2E:case 0x995B4F19:
+   case 0xAC641C9A:case 0x69BE105F:case 0x58FED40C:return 1;
+   case 0x1D4C528A:case 0xC9A23663:case 0xAED56539:
+   case 0x917311A8:case 0x49C12CE0:case 0xF5D208E9:
+   case 0xA0E3AB7F:case 0xDAB87ACE:case 0xFC364CF7:return 2;
+   case 0xE067789F:case 0xF6DA9DB6:case 0x98647411:
+   case 0x596DBAB8:case 0xF6D4976D:
+   case 0x1FA32872:case 0x12E116B2:case 0xDBF778A1:return 3;
+   default:return 0;
+  }
+ }
+ inline unsigned coverage(const Record& r){
+  unsigned m=0;for(unsigned i=0;i<r.count;i++)if(r.pieces[i].item)m|=clothingCategory(r.pieces[i].category);return m;
+ }
+ inline bool losesCoverage(const Record& from,const Record& to){
+  return (coverage(from)&~coverage(to))!=0;
+ }
+ inline bool pickupAccessory(uint32_t c){
+  switch(c){
+   case 0x9925C067:case 0x1D79B81C:case 0xF9C3EB12:
+   case 0xD49A5421:case 0xBE054C73:case 0x1C1DD8CE:
+   case 0x7A4CDFC3:case 0xBD36AE49:case 0x3599A872:return true;
+   default:return false;
+  }
+ }
+ inline bool sameExceptPickup(const Record& a,const Record& b){
+  for(unsigned i=0;i<a.count;i++)if(!pickupAccessory(a.pieces[i].category)&&!contains(b,a.pieces[i]))return false;
+  for(unsigned i=0;i<b.count;i++)if(!pickupAccessory(b.pieces[i].category)&&!contains(a,b.pieces[i]))return false;
+  return true;
+ }
 // A game handle is never written to disk. Only replay keys on the original body.
 inline bool replay(Ped p,const Record& r,uint64_t epoch){
  auto ready=[&]{return safe(p)&&model(p)==r.model&&integratedRequest(10)==r.model&&
-  integratedRequest(12)==epoch&&integratedRequest(13)==r.look;};
+  integratedRequest(11)==r.model&&integratedRequest(12)==epoch&&integratedRequest(13)==r.look;};
  Record now;
  if(!ready()||!readPlayer(p,r.model,r.look,now))return false;
  if(now.checksum==r.checksum)return true;
+ if(losesCoverage(now,r)){integratedLog("BodyMix Wardrobe Fix: unsafe replay refused (coverage loss)");return false;}
  for(unsigned i=0;i<r.count;i++)if(!contains(now,r.pieces[i])&&!validKey(r.pieces[i]))return false;
  auto backup=outfitSave(p);
  if(!backup)return false;
@@ -112,7 +153,7 @@ inline bool replay(Ped p,const Record& r,uint64_t epoch){
    if(contains(r,k)||!validKey(k))continue;
    bool same=false;
    for(unsigned j=0;j<r.count;j++)if(r.pieces[j].item==k.item)same=true;
-   if(!same){extra=k.item;break;}
+   if(!same && !(clothingCategory(k.category)&~coverage(r))){extra=k.item;break;}
   }
   lastItem=extra;
   ok=extra&&ready()&&pedWornRemove(p,extra)&&ready()&&readPlayer(p,r.model,r.look,now);
@@ -120,10 +161,10 @@ inline bool replay(Ped p,const Record& r,uint64_t epoch){
  ok=ok&&now.checksum==r.checksum;
  if(!ok){
   char msg[180];
-  std::snprintf(msg,sizeof msg,"BodyMix Lite 2.6.7: key replay incomplete last=%08x have=%llu want=%llu",lastItem,now.count,r.count);
+  std::snprintf(msg,sizeof msg,"BodyMix Lite 2.6.9.2: key replay incomplete last=%08x have=%llu want=%llu",lastItem,now.count,r.count);
   integratedLog(msg);
  }
- if(!ok&&ready()&&!outfitApply(p,backup))integratedLog("BodyMix Lite 2.6.7: rollback failed");
+ if(!ok&&ready()&&!outfitApply(p,backup))integratedLog("BodyMix Lite 2.6.9.2: rollback failed");
  outfitRelease(backup);
  return ok;
 }

@@ -142,6 +142,26 @@ pub fn slots(id: u32) -> Option<([u32; 2], Vec<SlotState>)> {
     Some((current, out))
 }
 
+/// Read one existing registry slot without invoking a game function or building an outfit.
+/// Verify the name/handle and record still refer to the same slot after reading.
+pub fn read_slot(id:u32,name:u32)->Option<Pieces>{
+    let rec=record(id)?;
+    let slots=mem::u64(rec+0x10)? as usize;
+    let count=(mem::u32(rec+0x18)?&0xffff)as usize;
+    if slots<0x10000||count>64{return None}
+    for i in 0..count{
+        let e=slots+i*16;
+        if mem::u32(e)!=Some(name){continue}
+        let handle=mem::u32(e+4)?;
+        if handle&0xffff==0xffff{return None}
+        let pieces=crate::watch::state_pieces(handle)?;
+        if record(id)!=Some(rec)||mem::u64(rec+0x10)!=Some(slots as u64)
+            ||mem::u32(e)!=Some(name)||mem::u32(e+4)!=Some(handle){return None}
+        return Some(pieces)
+    }
+    None
+}
+
 /// The pieces of BASE of `id` now, for the log: the first `n` as text, and how many there are.
 pub fn base_text(id: u32, n: usize) -> String {
     match slots(id).and_then(|(_, s)| s.into_iter().find(|s| s.name == BASE_NAME)).and_then(|s| s.pieces) {
@@ -193,11 +213,19 @@ pub fn is_raw(handle: u32) -> bool {
 /// script lock: only into a raw slot and only from a non-empty list (see the module's notes).
 /// `Err` says why not, for the log.
 pub fn store(id: u32, name: u32, pieces: &[(u32, u32)]) -> Result<(), &'static str> {
+    store_impl(id,name,pieces,None)
+}
+fn same_pieces(a:&[(u32,u32)],b:&[(u32,u32)])->bool{a.len()==b.len()&&a.iter().all(|p|b.contains(p))}
+pub fn store_exact_if(id:u32,name:u32,old:&[(u32,u32)],pieces:&[(u32,u32)])->Result<(), &'static str>{
+    store_impl(id,name,pieces,Some(old))
+}
+fn store_impl(id:u32,name:u32,pieces:&[(u32,u32)],expected:Option<&[(u32,u32)]>)->Result<(), &'static str>{
     if pieces.is_empty() {
         return Err("nothing to store");
     }
     locked(|| {
         let Some(h) = handle(id, name) else { return Err("no such slot") };
+        if expected.is_some_and(|old|!crate::watch::state_pieces(h).is_some_and(|p|same_pieces(&p,old))){return Err("registry changed before migration")}
         if !is_raw(h) {
             return Err("not raw, skipped");
         }
@@ -215,12 +243,17 @@ pub fn store(id: u32, name: u32, pieces: &[(u32, u32)]) -> Result<(), &'static s
                 let pair = [p.0, p.1];
                 routine::<AddPiece>(0x01d8_e120)(pair.as_ptr(), s, 0, 0);
             }
-            let held = crate::watch::state_pieces(s).map_or(0, |p| p.len());
+            let read=crate::watch::state_pieces(s);
+            let held=read.as_ref().map_or(0,|p|p.len());
+            if expected.is_some()&&!read.is_some_and(|p|same_pieces(&p,pieces)){
+                routine::<OnState>(0x01ad_8a70)(s);return Err("prepared BASE did not match exact keys")
+            }
             let done = if held == 0 { 0 } else { routine::<Store>(0x027c_4bb0)(id, s, name) };
             routine::<OnState>(0x01ad_8a70)(s);
             match (held, done) {
                 (0, _) => Err("the pieces did not go into the new state"),
                 (_, 0) => Err("the game's STORE refused"),
+                _ if expected.is_some()&&!handle(id,name).and_then(crate::watch::state_pieces).is_some_and(|p|same_pieces(&p,pieces)) => Err("STORE readback mismatch"),
                 _ => Ok(()),
             }
         }

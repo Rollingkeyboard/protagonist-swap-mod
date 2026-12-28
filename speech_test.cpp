@@ -1,4 +1,11 @@
 #include "integrated.cpp"
+// Standalone speech test: clean-body bridge is deliberately unavailable.
+extern "C" int bodymix_clean_observe(uint64_t,const uint32_t*,uint32_t){return 0;}
+extern "C" int bodymix_clean_candidates(uint64_t,uint32_t*,uint32_t){return 0;}
+extern "C" int bodymix_clean_confirm(uint64_t,const uint32_t*,uint32_t){return 0;}
+extern "C" int bodymix_clean_ready(uint64_t,uint32_t*,uint32_t){return 0;}
+extern "C" uint64_t bodymix_clean_epoch(){return 0;}
+
 #include <cassert>
 int main(){
  using namespace pickup::speech;

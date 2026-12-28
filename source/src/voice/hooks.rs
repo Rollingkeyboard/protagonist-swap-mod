@@ -561,10 +561,10 @@ unsafe extern "system" fn h1(h: HANDLE, buf: *mut u8, len: u32, nread: *mut u32,
         // only (never REAL_H1, which may be that re-hook: an endless loop).
         stats::REENTERED.fetch_add(1, Relaxed);
         let first = REAL_H1_FIRST.load(Acquire);
-        let real: ReadFileFn = std::mem::transmute(if first != 0 { first } else { REAL_H1.load(Acquire) });
+        let real: ReadFileFn = std::mem::transmute(selected_h1_real(if first != 0 { first } else { REAL_H1.load(Acquire) }));
         return real(h, buf, len, nread, ov);
     }
-    let real: ReadFileFn = std::mem::transmute(REAL_H1.load(Acquire));
+    let real: ReadFileFn = std::mem::transmute(selected_h1_real(REAL_H1.load(Acquire)));
     // PRIVATE build: the gate off, the read passes through untouched (as with no voice mod).
     let ctx = crate::voice::active_ctx();
     // Phase 0 log build: the gate off, cut_window reads are still observed (log only).
@@ -773,7 +773,21 @@ fn self_ref(addr: usize) -> String {
 // implementation through H1. Do not reuse Classic game offsets or its watchdog.
 thread_local! { static NATIVE_SOURCE: Cell<Option<usize>> = const { Cell::new(None) }; }
 static NATIVE_STATS: [[AtomicU64;4];2] = [const { [const {AtomicU64::new(0)};4] };2];
-const SOURCE_NAMES: [&str;2] = ["darner.exe","darner_native.dll"];
+static NATIVE_REAL:[AtomicUsize;2]=[const{AtomicUsize::new(0)};2];
+fn native_source_name(i:usize)->String{
+    let base=if i==0{(unsafe{GetModuleHandleW(std::ptr::null())}) as usize}else{super::READER.get().map_or(0,|r|r.base)};
+    if base==0{return format!("native source {i}");}
+    win::module_path(base as _).file_name().map(|n|n.to_string_lossy().into_owned()).unwrap_or_else(||format!("native source {i}"))
+}
+fn selected_h1_real(default:usize)->usize{
+    NATIVE_SOURCE.with(|s|s.get().map_or(default,|i|{
+        let real=NATIVE_REAL[i].load(Acquire);
+        if real!=0{real}else{default}
+    }))
+}
+fn allowed_native_reader(before:usize,stock:usize,alternate:usize,lmb:bool)->bool{
+    before!=0&&(before==stock || (lmb&&alternate!=0&&before==alternate))
+}
 
 fn count_native(column:usize) {
     NATIVE_SOURCE.with(|src|if let Some(i)=src.get(){NATIVE_STATS[i][column].fetch_add(1,Relaxed);});
@@ -800,7 +814,7 @@ unsafe fn submit_native(h:HANDLE,buf:*mut u8,len:u32,ov:*mut OVERLAPPED)->BOOL {
     let off=native_offset(ov);
     let event=(*ov).hEvent;
     let route=super::GATE.load(Acquire);
-    let read:ReadFileFn=std::mem::transmute(REAL_H1.load(Acquire));
+    let read:ReadFileFn=std::mem::transmute(if NATIVE_REAL[1].load(Acquire)!=0{NATIVE_REAL[1].load(Acquire)}else{REAL_H1.load(Acquire)});
     let result=read(h,buf,len,std::ptr::null_mut(),ov);
     let err=GetLastError();
     if result!=0||err==ERROR_IO_PENDING {
@@ -863,7 +877,7 @@ unsafe extern "system" fn native_read<const I:usize>(h:HANDLE,buf:*mut u8,len:u3
 pub fn native_summary() {
     let [submitted,pending,completed,candidates,unrelated]=ASYNC.each_ref().map(|x| x.load(Relaxed));
     logring::text(format!("NATIVE ASYNC submitted={submitted} pending={pending} completed={completed} candidates={candidates} unrelated={unrelated}"));
-    for (i,name) in SOURCE_NAMES.iter().enumerate() {
+    for i in 0..NATIVE_STATS.len() { let name=native_source_name(i);
         let s=&NATIVE_STATS[i];
         logring::text(format!("NATIVE {name} ReadFile calls={} story={} audio={} story_splices={}",
             s[0].load(Relaxed),s[1].load(Relaxed),s[2].load(Relaxed),s[3].load(Relaxed)));
@@ -877,6 +891,9 @@ pub fn install_native_reads() {
     let kernel=unsafe{GetModuleHandleW(win::wide("kernel32.dll").as_ptr())};
     let Some(read)= (unsafe{GetProcAddress(kernel,b"ReadFile\0".as_ptr())}) else{return};
     let real=read as *const () as usize;
+    let lmb=crate::lmb_native_image(exe);
+    let kernelbase=unsafe{GetModuleHandleW(win::wide("KernelBase.dll").as_ptr())};
+    let alternate=if kernelbase.is_null(){0}else{unsafe{GetProcAddress(kernelbase,b"ReadFile\0".as_ptr())}.map_or(0,|p|p as usize)};
     REAL_H1_FIRST.store(real,Release);
     REAL_H1.store(real,Release);
     let Some(completion)=(unsafe{GetProcAddress(kernel,b"GetOverlappedResult\0".as_ptr())}) else{return};
@@ -890,12 +907,20 @@ pub fn install_native_reads() {
             let (lo,hi)=win::image_range(base).ok_or("image unavailable")?;
             let slot=win::import_slot(base,dll,name).ok_or("import absent")?;
             if slot<lo||slot>hi.saturating_sub(8)||slot%8!=0{return Err("invalid import");}
-            if read_slot(slot)!=Some(original){return Err("nonstandard reader left untouched");}
+            let before=read_slot(slot).ok_or("unreadable import")?;
+            // The API-set import can resolve to KernelBase rather than the
+            // kernel32 thunk. Never chain arbitrary third-party detours.
+            let compatible=if name=="ReadFile"{allowed_native_reader(before,original,alternate,lmb)}else{before==original};
+            if !compatible{
+                logring::text(format!("Native {name} {} actual={} expected={} alternate={}",native_source_name(source),self_ref(before),self_ref(original),self_ref(alternate)));
+                return Err("nonstandard reader left untouched");
+            }
+            if name=="ReadFile"{NATIVE_REAL[source].store(before,Release);}
             // Native imports are fully resolved. Restore their original page permissions.
             unsafe {
                 let mut old=0;
                 if VirtualProtect(slot as _,8,PAGE_READWRITE,&mut old)==0{return Err("import not writable");}
-                let changed=AtomicUsize::from_ptr(slot as *mut usize).compare_exchange(original,entry,SeqCst,SeqCst);
+                let changed=AtomicUsize::from_ptr(slot as *mut usize).compare_exchange(before,entry,SeqCst,SeqCst);
                 let mut ignored=0;
                 if VirtualProtect(slot as _,8,old,&mut ignored)==0{return Err("page restore failed");}
                 changed.map_err(|_|"reader changed")?;
@@ -903,7 +928,7 @@ pub fn install_native_reads() {
             Ok(())
         })();
         if name=="GetOverlappedResult"&&status.is_ok(){COMPLETION_ON.store(true,Release);}
-        let line=format!("BodyMix Lite 2.6.7 Native {name} {}: {}",SOURCE_NAMES[source],status.err().unwrap_or("installed"));
+        let line=format!("BodyMix Lite 2.7.1 Native {name} {}: {}",native_source_name(source),status.err().unwrap_or("installed"));
         crate::log(&line);logring::text(line);
     }
 }
@@ -921,8 +946,8 @@ pub fn install_h2() {
     if before==0 || before==ours { logring::text("HOOK H2 invalid reader");return; }
     REAL_H2.store(before, SeqCst);
     let ok = unsafe { swap_slot(slot, before, ours) };
-    let source=if native {"darner_native.dll"} else {"host exe"};
-    let status=format!("BodyMix Lite 2.6.7 voice reader={source} H2 installed={ok}");
+    let source=if native { win::module_path(host as _).file_name().map(|n|n.to_string_lossy().into_owned()).unwrap_or_else(||"native runtime".into()) } else {"host exe".into()};
+    let status=format!("BodyMix Lite 2.7.1 voice reader={source} H2 installed={ok}");
     crate::log(&status);
     logring::text(status);
     logring::text(format!(
@@ -1523,4 +1548,13 @@ mod tests {
         drop((fa, fb));
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[test]
+fn native_reader_requires_stock_or_verified_lmb_api_set(){
+    assert!(allowed_native_reader(10,10,20,false));
+    assert!(!allowed_native_reader(20,10,20,false));
+    assert!(allowed_native_reader(20,10,20,true));
+    assert!(!allowed_native_reader(30,10,20,true));
+    assert!(!allowed_native_reader(0,0,0,true));
 }

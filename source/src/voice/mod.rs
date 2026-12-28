@@ -138,9 +138,42 @@ fn independent_voice_slots() {
 /// voice places no hooks, so the two never splice the same read.
 pub(crate) fn separate_dll() -> Option<&'static str> {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    ["vicki-voice.dll", "vicki_voice.dll"].into_iter().find(|n| {
+    ["vicki-voice.dll", "vicki_voice.dll", "mandy-voice.dll", "mandy_voice.dll", "vicki-cutscenes.dll", "mandy-cutscenes.dll"].into_iter().find(|n| {
         let w = win::wide(n);
         !unsafe { GetModuleHandleW(w.as_ptr()) }.is_null()
+    })
+}
+
+fn is_separate_voice_file(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    ["vicki-voice.dll", "vicki_voice.dll", "mandy-voice.dll", "mandy-cutscenes.dll"].contains(&n.as_str())
+}
+
+/// The separate voice mod files lying in our own DLL's folder, found once. Looking at the files
+/// on disk gives the same answer whatever order the DLLs load in, unlike `separate_dll`. If any
+/// are there, the built-in voice stands down completely: no hooks, no ini read, no log, no pack.
+/// Only when this DLL came in from a mods folder, where the host loads every DLL: as winmm.dll
+/// the folder is the game's own, a leftover file there is loaded by nothing, and only a voice
+/// DLL that is really loaded (`separate_dll`) keeps the voice's hooks out, as in 3.1. Our own
+/// file is never counted, whatever it is named.
+pub(crate) fn separate_files() -> &'static [String] {
+    static FOUND: OnceLock<Vec<String>> = OnceLock::new();
+    FOUND.get_or_init(|| {
+        if unsafe { crate::AS_PROXY } {
+            return Vec::new();
+        }
+        let Some(own) = crate::SELF_PATH.get() else { return Vec::new() };
+        let own_name = own.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        let Some(dir) = own.parent() else { return Vec::new() };
+        let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+        let mut names: Vec<String> = entries
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| is_separate_voice_file(n) && n.to_ascii_lowercase() != own_name)
+            .collect();
+        names.sort();
+        names
     })
 }
 
@@ -193,7 +226,7 @@ fn resolve(p: &str) -> PathBuf {
 }
 
 /// Unix seconds -> "YYYY-MM-DD HH:MM:SS" (UTC).
-fn utc_text(secs: u64) -> String {
+pub(crate) fn utc_text(secs: u64) -> String {
     let days = (secs / 86400) as i64;
     let rem = secs % 86400;
     // Howard Hinnant's civil_from_days.
@@ -435,7 +468,7 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
         }
         if READER.get().is_some_and(|r|r.native) {
             if cfg.hook_h1 { hooks::install_native_reads(); }
-            logring::text("Darner Native: Classic offsets disabled");
+            logring::text("Native runtime: Classic voice offsets disabled");
         } else if cfg.hook_h1 || cfg.hook_h4 {
             std::thread::spawn(move || game_and_slots(cfg));
         } else {
@@ -544,51 +577,188 @@ fn archive_path(explicit: &str, rel: &str) -> Option<PathBuf> {
     game_dir().map(|d| d.join(rel))
 }
 
-/// The first line of a game-dir.txt, if it names a folder that exists.
-fn dir_from_file(file: &Path) -> Option<PathBuf> {
-    let t = std::fs::read_to_string(file).ok()?;
-    let d = t.trim().trim_start_matches('\u{feff}').lines().next().unwrap_or("").trim();
-    (!d.is_empty() && Path::new(d).is_dir()).then(|| PathBuf::from(d))
+fn host_is_vodka(host: &Path) -> bool { host.file_name().is_some_and(|n| n.eq_ignore_ascii_case("vodka.exe")) }
+
+/// The story archive, relative to the game folder.
+const STORY: &str = r"pack\story000\story000.rpf";
+
+/// Whether `d` is a game folder the voice can use: it holds the story archive.
+fn has_story(d: &Path) -> bool {
+    d.join(STORY).is_file()
 }
 
-fn host_is_vodka(host: &Path) -> bool {
-    host.file_name().is_some_and(|n| n.eq_ignore_ascii_case("vodka.exe"))
+/// A path as a person or a launcher writes it, with the BOM, spaces and quotes taken off. An
+/// empty one gives None.
+fn clean_path(s: &str) -> Option<PathBuf> {
+    let s = s.trim_start_matches('\u{feff}').trim().trim_matches('"').trim();
+    (!s.is_empty()).then(|| PathBuf::from(s))
 }
 
-/// The game dir from files and the environment only (no waiting):
-/// 1. game-dir.txt beside the host exe (VODKA writes it; as before), then LARP_GAME_DIR (the VODKA
-/// launcher and larp set it);
-/// 2. CNF / larp-more-better: the exe is `<root>\bin\larp*.exe` and game-dir.txt is in `<root>`;
-/// 3. Darner: DARNER_GAME_DIR (its start .cmd sets it).
-fn game_dir_from_files() -> Option<(PathBuf, &'static str)> {
-    let host = win::module_path(std::ptr::null_mut());
-    if let Some(d) = dir_from_file(&host.with_file_name("game-dir.txt")) {
-        return Some((d, "game-dir.txt beside the host exe"));
-    }
-    // The VODKA launcher writes no game-dir.txt beside vodka.exe (seen 2026-12-21: the voice then
-    // looked in VODKA's image cache and stayed off); it gives the game folder as LARP_GAME_DIR,
-    // as larp does. A folder that holds the story archive is taken.
-    if let Ok(v) = std::env::var("LARP_GAME_DIR") {
-        let d = PathBuf::from(v.trim().trim_matches('"'));
-        if d.join("pack").join("story000").join("story000.rpf").is_file() {
-            return Some((d, "LARP_GAME_DIR"));
-        }
-    }
-    if host_is_vodka(&host) {
-        return None;
-    }
-    if let Some(bin) = host.parent().filter(|b| b.file_name().is_some_and(|n| n.eq_ignore_ascii_case("bin"))) {
-        if let Some(d) = bin.parent().and_then(|root| dir_from_file(&root.join("game-dir.txt"))) {
-            return Some((d, "game-dir.txt in the folder above bin"));
-        }
-    }
-    if let Ok(v) = std::env::var("DARNER_GAME_DIR") {
-        let d = v.trim().trim_matches('"');
-        if !d.is_empty() && Path::new(d).is_dir() {
-            return Some((PathBuf::from(d), "DARNER_GAME_DIR"));
+/// A small text file read as the settings read theirs (UTF-8, UTF-16 with a BOM, else the ANSI
+/// code page).
+fn read_text(file: &Path) -> Option<String> {
+    std::fs::read(file).ok().map(|b| crate::settings::decode(&b))
+}
+
+/// The first line of a game-dir.txt (VODKA, LMB and Hustler write one; LMB's setup may add a BOM).
+fn dir_from_text(text: &str) -> Option<PathBuf> {
+    clean_path(text.trim_start_matches('\u{feff}').lines().next()?)
+}
+
+/// The value of `"gameDir"` in a launcher-config.json (VODKA's launcher), unescaped. A plain
+/// scan, no JSON library: the first `"gameDir"` key followed by a string.
+fn json_game_dir(text: &str) -> Option<PathBuf> {
+    let at = text.find("\"gameDir\"")?;
+    let rest = &text[at + 9..];
+    let rest = rest.trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return (!out.is_empty()).then(|| PathBuf::from(out)),
+            '\\' => match chars.next()? {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'u' => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    out.push(char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?);
+                }
+                other => out.push(other),
+            },
+            c => out.push(c),
         }
     }
     None
+}
+
+/// The value of the last `game_dir =` line of a protagonist-swap.ini, taken as settings.rs takes
+/// it (a folder's name may hold a semicolon, so the line is not cut there).
+fn ini_text_game_dir(text: &str) -> Option<PathBuf> {
+    text.lines()
+        .filter_map(|l| l.split_once('='))
+        .filter(|(k, _)| k.trim().eq_ignore_ascii_case("game_dir"))
+        .last()
+        .and_then(|(_, v)| clean_path(v))
+}
+
+/// Whether a folder's own name is `name` (case ignored).
+fn named(d: &Path, name: &str) -> bool {
+    d.file_name().is_some_and(|n| n.eq_ignore_ascii_case(name))
+}
+
+/// The game dir from files, the environment and the command line (no waiting), looked up once.
+fn game_dir_from_files() -> Option<(PathBuf, &'static str)> {
+    static FOUND: OnceLock<Option<(PathBuf, &'static str)>> = OnceLock::new();
+    FOUND.get_or_init(search_game_dir).clone()
+}
+
+/// Every place a runtime names the game folder, in order of trust: first what this process was
+/// told (it names the copy of the game that is running), then what the player wrote, then the
+/// files the runtimes leave beside themselves. The first folder that holds the story archive is
+/// taken, and every place tried goes into one log line. Only the exact spots each runtime uses
+/// are read, so a stray game-dir.txt higher up (for example in a folder that holds several test
+/// copies) is never taken.
+fn search_game_dir() -> Option<(PathBuf, &'static str)> {
+    let host = win::module_path(std::ptr::null_mut());
+    let host_dir = host.parent().map(Path::to_path_buf);
+    let dll_dir = crate::SELF_PATH.get().and_then(|p| p.parent()).map(Path::to_path_buf);
+    // Where it came from, the file or argument read (if any), and the folder or why there is none.
+    let mut c: Vec<(&'static str, String, Result<PathBuf, &'static str>)> = Vec::new();
+    let from_file = |f: &Path, parse: fn(&str) -> Option<PathBuf>, what: &'static str| match read_text(f) {
+        None => Err("no file"),
+        Some(t) => parse(&t).ok_or(what),
+    };
+
+    // 1. What this process was told: the VODKA launcher, larp and Hustler's START.cmd set
+    //    LARP_GAME_DIR, Darner's start .cmd sets DARNER_GAME_DIR.
+    for k in ["LARP_GAME_DIR", "DARNER_GAME_DIR"] {
+        c.push((k, String::new(), std::env::var(k).ok().and_then(|v| clean_path(&v)).ok_or("not set")));
+    }
+    // 2. The command line: VODKA's launcher, LMB and Darner start `<runtime> run "<game>\<title>.exe"
+    //    --execute` (the title's name varies). An argument that is a file gives its folder.
+    for a in std::env::args_os().skip(1).take(64) {
+        let p = PathBuf::from(&a);
+        if p.is_absolute() && p.is_file() {
+            if let Some(d) = p.parent() {
+                c.push(("the command line", a.to_string_lossy().into_owned(), Ok(d.to_path_buf())));
+            }
+        }
+    }
+    // 3. The player's own word: game_dir in protagonist-swap.ini, read from the file because the
+    //    settings are loaded only once the game is found, after the voice has looked. After what
+    //    the process was told, because it goes stale when the game moves (and on VODKA the image
+    //    check cannot correct it), but before the runtimes' files.
+    match crate::settings::file() {
+        Some(f) => c.push(("game_dir in protagonist-swap.ini", String::new(), from_file(&f, ini_text_game_dir, "not set"))),
+        None => c.push(("game_dir in protagonist-swap.ini", String::new(), Err("no file"))),
+    }
+    // 4. game-dir.txt beside the host exe (VODKA portable), or in <root> when the exe is in
+    //    <root>\bin (LMB, Hustler, CNF); then one folder above the DLL's mods folder (LMB
+    //    <root>\mods).
+    let mut txts: Vec<PathBuf> = Vec::new();
+    if let Some(d) = &host_dir {
+        txts.push(d.join("larp-game-dir.txt"));
+        txts.push(d.join("game-dir.txt"));
+        if named(d, "bin") {
+            if let Some(root) = d.parent() {
+                txts.push(root.join("game-dir.txt"));
+            }
+        }
+    }
+    if let Some(up) = dll_dir.as_deref().filter(|d| named(d, "mods")).and_then(Path::parent) {
+        txts.push(up.join("game-dir.txt"));
+    }
+    for (i, f) in txts.iter().enumerate() {
+        if !txts[..i].contains(f) {
+            c.push(("game-dir.txt", f.display().to_string(), from_file(f, dir_from_text, "empty")));
+        }
+    }
+    // 5. The VODKA launcher's launcher-config.json, "gameDir": portable beside the exe or one
+    //    folder up, else in the launcher's own folders.
+    let mut cfgs: Vec<PathBuf> = Vec::new();
+    for d in host_dir.iter().flat_map(|d| d.ancestors().take(2)) {
+        cfgs.push(d.join("launcher-config.json"));
+    }
+    if let Some(a) = std::env::var_os("APPDATA") {
+        cfgs.push(PathBuf::from(a).join(r"app.skuza.vodka\launcher-config.json"));
+    }
+    if let Some(l) = std::env::var_os("LOCALAPPDATA") {
+        let l = PathBuf::from(l);
+        cfgs.push(l.join(r"vodka\launcher-config.json"));
+        cfgs.push(l.join(r"app.skuza.vodka\launcher-config.json"));
+    }
+    for f in &cfgs {
+        c.push(("gameDir in launcher-config.json", f.display().to_string(), from_file(f, json_game_dir, "no gameDir")));
+    }
+    // 6. The host exe's folder and the one above it (a game unpacked beside the runtime).
+    for d in host_dir.iter().flat_map(|d| d.ancestors().take(2)) {
+        c.push(("the folder of the host exe", String::new(), Ok(d.to_path_buf())));
+    }
+
+    let mut tried: Vec<String> = Vec::new();
+    let mut found = None;
+    for (from, src, d) in c {
+        let at = if src.is_empty() { String::new() } else { format!(" {src}") };
+        let d = match d {
+            Ok(d) => d,
+            Err(why) => {
+                tried.push(format!("{from}{at}: {why}"));
+                continue;
+            }
+        };
+        let ok = has_story(&d);
+        tried.push(format!("{from}{at}: {} ({})", d.display(), if ok { "story archive" } else { "no story archive" }));
+        if ok {
+            found = Some((d, from));
+            break;
+        }
+    }
+    logring::text(format!(
+        "GAMEDIR {}: {}",
+        if found.is_some() { "found" } else { "not found (the game image's folder is tried next)" },
+        tried.join(" | ")
+    ));
+    found
 }
 
 /// For Protagonist Swap's host line: the game dir the voice will use, and where it came from.
@@ -622,13 +792,34 @@ fn choose_reader(exe: usize, native: Option<usize>, slot: impl Fn(usize)->Option
     Some(Reader {base, slot:slot(base)?, native:native.is_some()})
 }
 
-pub(crate) fn select_reader(darner: bool) -> bool {
-    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+fn unique_runtime(candidates: &[usize]) -> usize {
+    let mut found = candidates.iter().copied().filter(|&base| base != 0);
+    match (found.next(), found.next()) {
+        (Some(base), None) => base,
+        _ => 0,
+    }
+}
+
+pub(crate) fn select_reader(kind: &str) -> bool {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     let exe = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
     if exe == 0 {return false;}
-    let native = if darner && win::import_slot(exe,"darner_native.dll","darner_start").is_some() {
-        let name:Vec<u16>="darner_native.dll".encode_utf16().chain([0]).collect();
-        Some(unsafe { GetModuleHandleW(name.as_ptr()) } as usize)
+    let module = |name: &str| {
+        let wide:Vec<u16>=name.encode_utf16().chain([0]).collect();
+        unsafe { GetModuleHandleW(wide.as_ptr()) }
+    };
+    let native = if kind == "darner" && win::import_slot(exe,"darner_native.dll","darner_start").is_some() {
+        Some(module("darner_native.dll") as usize)
+    } else if kind == "larp" && !module("larp_hal.dll").is_null() {
+        // LMB 0.9.1 Moonshot: the HAL loads a separate runtime. Do not fall back
+        // to the EXE if the native runtime is missing or ambiguous.
+        let candidates = ["larp_runtime.dll", "larp_runtime_znver5.dll"].map(|name| {
+            let handle = module(name);
+            if !handle.is_null() && unsafe { GetProcAddress(handle,b"nvi_runtime_init_v1\0".as_ptr()) }.is_some() {
+                handle as usize
+            } else {0}
+        });
+        Some(unique_runtime(&candidates))
     } else {None};
     let Some(r)=choose_reader(exe,native,|base|win::import_slot(base,"ntdll.dll","NtReadFile")) else {return false};
     let Some((lo,hi))=win::image_range(r.base) else {return false};
@@ -643,6 +834,9 @@ fn reader_routes() {
     assert_eq!(choose_reader(1,Some(0),|_|Some(11)),None);
     assert_eq!(choose_reader(1,Some(2),|b|(b==1).then_some(11)),None);
     assert_eq!(choose_reader(1,None,|_|None),None);
+    assert_eq!(unique_runtime(&[0,2]),2);
+    assert_eq!(unique_runtime(&[2,3]),0);
+    assert_eq!(unique_runtime(&[0,0]),0);
 }
 
 /// The runtime settings that change how the game's files are read, when set (empty otherwise).
@@ -779,6 +973,8 @@ fn find_game_logged(limit_ms: u64) -> Option<(usize, Instant)> {
 /// Walks this process's memory for a mapped image whose PE header is the game's (as in
 /// vicki-jumpsuit), told from a copy of the file by code at known places.
 unsafe fn find_game() -> Option<usize> {
+    let chosen = crate::CHOSEN_GAME.load(Relaxed);
+    if chosen != 0 {return Some(chosen); }
     let mut addr = 0x10000usize;
     let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
     while addr < 0x7FFF_FFFF_0000 {
@@ -787,7 +983,7 @@ unsafe fn find_game() -> Option<usize> {
         }
         let base = info.BaseAddress as usize;
         let size = info.RegionSize;
-        if info.State == MEM_COMMIT && info.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 && size >= 0x1000 && is_game_header(base) && is_mapped_image(base) {
+        if info.State == MEM_COMMIT && info.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 && size >= 0x1000 && is_game_header(base) && crate::game_copy_check(base, SIGS[0].0).2.is_none() && is_mapped_image(base) {
             return Some(base);
         }
         let next = base.saturating_add(size);
@@ -800,6 +996,7 @@ unsafe fn find_game() -> Option<usize> {
 }
 
 fn is_game_header(base: usize) -> bool {
+    if crate::lmb_native_image(base) {return true;}
     let mut h = [0u8; 0x400];
     if !win::bytes(base, &mut h) || &h[..2] != b"MZ" {
         return false;
@@ -810,7 +1007,7 @@ fn is_game_header(base: usize) -> bool {
     }
     let u16_at = |o: usize| u16::from_le_bytes([h[o], h[o + 1]]);
     let u32_at = |o: usize| u32::from_le_bytes([h[o], h[o + 1], h[o + 2], h[o + 3]]);
-    u16_at(pe + 4) == GAME_MACHINE && u32_at(pe + 8) == GAME_TIMESTAMP && u32_at(pe + 24 + 56) == GAME_SIZE_OF_IMAGE
+    u16_at(pe + 4) == GAME_MACHINE && u32_at(pe + 8) == GAME_TIMESTAMP && matches!(u32_at(pe + 24 + 56), GAME_SIZE_OF_IMAGE | 0x0B07_3000)
 }
 
 fn is_mapped_image(base: usize) -> bool {

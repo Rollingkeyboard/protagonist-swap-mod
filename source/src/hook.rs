@@ -9,6 +9,7 @@
 //! process suspended and none of them inside the bytes being changed ([`write_live`]).
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Diagnostics::Debug::{
@@ -18,8 +19,9 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_FREE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ,
-    PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualAlloc, VirtualProtect, VirtualQuery,
+    MEM_COMMIT, MEM_FREE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE, PAGE_EXECUTE_READ,
+    PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READWRITE,
+    VirtualAlloc, VirtualProtect, VirtualQuery,
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, OpenThread, ResumeThread,
@@ -217,10 +219,37 @@ pub fn hook_mid(place: usize, bytes: &[u8], before: Before, what: &'static str) 
 #[repr(C, align(16))]
 struct AlignedContext(CONTEXT);
 
+/// Set once any patch has been written into the game's code by [`write_live`].
+static WROTE_ANY: AtomicBool = AtomicBool::new(false);
+
+/// Whether any patch is live in the game's code (then a failed install must not be tried again
+/// on another copy of the game).
+pub fn wrote_any() -> bool {
+    WROTE_ANY.load(Relaxed)
+}
+
 /// Writes every patch with all other threads of the process suspended, and only when none of
 /// them stands inside the bytes being changed (else they are let go and it is tried again).
 /// Nothing is allocated while threads are suspended (one of them may hold the heap's lock).
 pub fn write_live(patches: &[Patch]) -> Result<(), String> {
+    // Every patch's place must be live, executable code before any thread is held (a read-only
+    // view of the game's file has the same bytes but cannot be hooked).
+    for p in patches {
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a query of our own address space into a buffer of ours.
+        let queried = unsafe { VirtualQuery(p.at as *const c_void, &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } != 0;
+        let executable = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+        if !queried
+            || info.State != MEM_COMMIT
+            || info.Protect & executable == 0
+            || info.Protect & (PAGE_GUARD | PAGE_NOACCESS) != 0
+        {
+            return Err(format!(
+                "{}: the code at {:#x} is not live executable code (state {:#x}, protection {:#x}); nothing was written",
+                p.what, p.at, info.State, info.Protect
+            ));
+        }
+    }
     for attempt in 0..50 {
         let threads = other_threads();
         let mut suspended: Vec<HANDLE> = Vec::with_capacity(threads.len());
@@ -253,6 +282,7 @@ pub fn write_live(patches: &[Patch]) -> Result<(), String> {
                     failed = Some((p.what, why, p.at));
                     break;
                 }
+                WROTE_ANY.store(true, Relaxed);
             }
         }
         for &h in &suspended {

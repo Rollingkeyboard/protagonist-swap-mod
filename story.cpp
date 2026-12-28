@@ -180,7 +180,15 @@ unsigned run(Api call,uint64_t target){
 #ifndef BODYMIX_TEST
 void storyTick(){
  auto call=api();
+ if(!call)return;
  auto key=call(0);
+ if(!key&&call(20)&&!state.temp.valid()){
+  auto p=me();
+  if(safe(p)&&groundReady(p)&&TASK::IS_PED_STILL(p)&&!ENTITY::IS_ENTITY_IN_AIR(p)){
+   const auto current=model(p);
+   if(current==0x95460bfdb3907738ULL||current==0x63073d1ee4a0783aULL)key=call(19);
+  }
+ }
  if(key)call(run(call,key));
 }
 #endif

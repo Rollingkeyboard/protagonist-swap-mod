@@ -196,7 +196,10 @@ void loop(){
   }
   auto id=model(p);
   dialogueTick(p,id);
-  if(wardrobe::tick(p,id)) continue;
+  tattoo_probe::tick(p,id);
+  clean_body::tick(p,id);
+  if(wardrobeReady&&wardrobe::tick(p,id)) continue;
+  if(!wardrobeReady&&supported(id)&&!::state.temp.valid()&&safe(p))integratedRequest(17);
   if(last!=p||prior!=id){
    recent.clear();drops.clear();ready=false;state=-1;next=report=0;
    last=p;prior=id;
@@ -207,6 +210,7 @@ void loop(){
    recent.clear();drops.clear();ready=false;continue;
   }
   if(allow(id,true,true,hatSwitch))PLAYER::_SET_PLAYER_CAN_PICKUP_HAT(PLAYER::GET_PLAYER_INDEX(),TRUE);
+  if(!wornKeysReady)continue;
   auto now=GetTickCount64();if(now<next)continue;next=now+160;
   auto here=at(p);scan(p,here,now);
   int n=pedWornKeys(p,pieces,512);

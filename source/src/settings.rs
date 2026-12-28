@@ -1,5 +1,5 @@
 //! The mod's settings: `protagonist-swap.ini` beside the DLL, read again every second while the game
-//! runs, and set from the F5 menu (which writes the file). For each of the two leads: which
+//! runs, and set from the menu (which writes the file). For each of the two leads: which
 //! character's look they wear, and which of that character's looks.
 
 use std::path::PathBuf;
@@ -112,13 +112,18 @@ static RECENT: Mutex<[Vec<&'static str>; LEADS]> = Mutex::new([Vec::new(), Vec::
 /// file's `characters_own_body` or the menu says so. The old `lucia_body` and `jason_body` lines
 /// are not read any more, so an update starts with it off. See `wears::build_entered`.
 static OWN_BODY: AtomicBool = AtomicBool::new(false);
+static NATIVE_WARDROBE: AtomicBool=AtomicBool::new(true);
+pub fn native_wardrobe()->bool{NATIVE_WARDROBE.load(Relaxed)}
+static NATIVE_LOCOMOTION: AtomicBool=AtomicBool::new(true);
+pub fn native_locomotion()->bool{NATIVE_LOCOMOTION.load(Relaxed)}
 /// TEST 22: whose moves (the brawling style) a lead built from a character's model gets:
 /// 0 the lead's own, 1 the other lead's, 2 the character's own. See `wears::body_lend`.
 static MOVES: [AtomicU8; LEADS] = [AtomicU8::new(0), AtomicU8::new(0)];
 
 /// Alpha 2.2: the key that opens and closes the menu (`menu_key` in the file: F1 to F12, or a
-/// Windows virtual-key code like 0x77). F5 unless the file says otherwise.
-static MENU_KEY: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0x74);
+/// Windows virtual-key code like 0x77). F7 unless the file says otherwise.
+const DEFAULT_MENU_KEY: u16 = 0x22; // PageDown
+static MENU_KEY: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(DEFAULT_MENU_KEY);
 
 pub fn menu_key() -> u16 {
     MENU_KEY.load(Relaxed)
@@ -420,17 +425,19 @@ pub fn swap_places() -> bool {
 
 const HEAD: &str = "\
 ; The Protagonist Swap mod (standalone DLL). Read again while the game runs.
-; F5 in the game opens the menu, where all of these are set; its changes are written here.
+; F7 in the game opens the menu, where all of these are set; its changes are written here.
 ; mod: on, or off (both leads as the game has them).
 ; vicki_voice: on (the default) or off: master switch for voice packs; lines already loaded may keep the old voice until a load.
-; lucia: lucia (herself), or a character's id as the F5 picker lists them (vicki, mandy, baelux, roxy, raul, mia, kat, ...).   lucia_look: that character's outfit, from 0.
+; lucia: lucia (herself), or a character's id as the menu lists them (vicki, mandy, baelux, roxy, raul, mia, kat, ...).   lucia_look: that character's outfit, from 0.
 ; wardrobe: off (always the look above) or on (the game's wardrobe, barber and shops on Lucia).
 ; jason_wardrobe: off or on, the same for Jason.
 ; jason: jason (himself), or a character's id (cal, boobie, drequan, raul, brian, vicki, mattia, ...).   jason_look: that character's outfit, from 0.
 ; swap_places: on, the character a lead plays as is shown as that lead (no doubles in scenes); off, as the game has them.
 ; voice_mode: auto, lucia, vicki, mandy (embedded or external packs, restart after installation)
 ; lucia_moves, jason_moves: whose fighting moves the lead gets: own (the lead's), other (the other lead's) or theirs (the character's own); shows after a load.
-; menu_key: the key that opens and closes the menu (also set in the menu itself): F1 to F12, A to Z, 0 to 9, Numpad0 to Numpad9, Insert, Delete, Home, End, PageUp, PageDown, Pause, ScrollLock, Tab, or a Windows virtual-key code like 0x2D. F5 by default.
+; native_wardrobe: on (default): native Lucia wardrobe/save authority for Mandy/Vicki; off uses legacy BodyMix automatic restores. Restart after changing.
+; native_locomotion: on (default) or off; private native walking, moods, wading and stairs for Mandy/Vicki with Lucia moves. Off reverts to Lucia movement.
+; menu_key: the key that opens and closes the menu (also set in the menu itself): F1 to F12, A to Z, 0 to 9, Numpad0 to Numpad9, Insert, Delete, Home, End, PageUp, PageDown, Pause, ScrollLock, Tab, or a Windows virtual-key code like 0x2D. PageDown by default.
 ; game_dir: the folder of your game (the one with game_scarlett_master.exe), only needed if the menu shows no pictures of the characters; read when the menu is first opened.
 ; characters_own_body: off, or on (VERY EXPERIMENTAL: Lucia and Jason are built from the character's own model; Mandy and Vicki support Live Wardrobe, swap places is not used, and scenes with the partner may break; shows after a load).
 ; lucia_recent, jason_recent: the characters last picked, kept by the mod for the picker.
@@ -448,7 +455,7 @@ fn text_now() -> String {
     let mode = voice_label().to_ascii_lowercase();
     let head: String = HEAD.lines().map(|l| format!("{l}\r\n")).collect();
     format!(
-        "{head}mod = {}\r\nvicki_voice = {}\r\nlucia = {}\r\nlucia_look = {}\r\nwardrobe = {}\r\njason = {}\r\njason_look = {}\r\njason_wardrobe = {}\r\nswap_places = {}\r\nlucia_was_swapped = {}\r\njason_was_swapped = {}\r\nlucia_moves = {}\r\njason_moves = {}\r\nmenu_key = {}\r\ncharacters_own_body = {}\r\ngame_dir = {}\r\nlend_extra = {}\r\nlucia_recent = {}\r\njason_recent = {}\r\ninstant_wardrobe = {}\r\nwardrobe_profiles = {}\r\nprofile_dress = {}\r\nvoice_mode = {mode}\r\n",
+        "{head}mod = {}\r\nvicki_voice = {}\r\nlucia = {}\r\nlucia_look = {}\r\nwardrobe = {}\r\njason = {}\r\njason_look = {}\r\njason_wardrobe = {}\r\nswap_places = {}\r\nlucia_was_swapped = {}\r\njason_was_swapped = {}\r\nlucia_moves = {}\r\njason_moves = {}\r\nmenu_key = {}\r\ncharacters_own_body = {}\r\nnative_locomotion = {}\r\nnative_wardrobe = {}\r\ngame_dir = {}\r\nlend_extra = {}\r\nlucia_recent = {}\r\njason_recent = {}\r\ninstant_wardrobe = {}\r\nwardrobe_profiles = {}\r\nprofile_dress = {}\r\nvoice_mode = {mode}\r\n",
         if restore() { "off" } else { "on" },
         if voice() { "on" } else { "off" },
         character(0).id,
@@ -464,6 +471,8 @@ fn text_now() -> String {
         moves_text(1),
         menu_key_name(),
         if own_body() { "on" } else { "off" },
+        if native_locomotion() { "on" } else { "off" },
+        if native_wardrobe() { "on" } else { "off" },
         game_dir(),
         lend_extra_text(),
         recent_text(0),
@@ -499,7 +508,7 @@ static KNOWN: AtomicBool = AtomicBool::new(false);
 
 /// The file's text. It is written as UTF-8, but a folder's name typed into it may come from an
 /// editor that saves in Windows' own code page or in UTF-16: the other lines must count all the same.
-fn decode(bytes: &[u8]) -> String {
+pub(crate) fn decode(bytes: &[u8]) -> String {
     if let Ok(text) = std::str::from_utf8(bytes) {
         return text.trim_start_matches('\u{feff}').to_string();
     }
@@ -579,13 +588,15 @@ fn apply(text: &str) {
             "jason_wardrobe" => WARDROBE[1].store(if matches!(v.as_str(), "off" | "0") { 0 } else { 1 }, Relaxed),
             "swap_places" => PLACES.store(matches!(v.as_str(), "on" | "1"), Relaxed),
             "characters_own_body" => OWN_BODY.store(matches!(v.as_str(), "on" | "1"), Relaxed),
+            "native_locomotion" => NATIVE_LOCOMOTION.store(!matches!(v.as_str(),"off"|"0"),Relaxed),
+            "native_wardrobe" => NATIVE_WARDROBE.store(!matches!(v.as_str(),"off"|"0"),Relaxed),
             "lend_extra" => {
                 let list: Vec<usize> = v.split(',').filter_map(|x| usize::from_str_radix(x.trim().trim_start_matches("0x").trim_start_matches('+'), 16).ok()).collect();
                 if let Ok(mut e) = LEND_EXTRA.lock() {
                     *e = list;
                 }
             }
-            "menu_key" => MENU_KEY.store(parse_menu_key(&v).unwrap_or(0x74), Relaxed),
+            "menu_key" => MENU_KEY.store(parse_menu_key(&v).unwrap_or(DEFAULT_MENU_KEY), Relaxed),
             "instant_wardrobe" => INSTANT.store(
                 match parse_instant(&v).unwrap_or(Instant::Off) {
                     Instant::Off => 0,
@@ -754,6 +765,8 @@ mod tests {
 
     #[test]
     fn the_game_folder_is_read_as_written_and_kept() {
+        assert_eq!(key_name(DEFAULT_MENU_KEY), "PageDown");
+        assert_eq!(parse_menu_key("F5"), Some(0x74));
         let dir = std::env::temp_dir().join(format!("pswap-test-{}-ini", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         crate::SELF_PATH.set(dir.join("protagonist-swap.dll")).unwrap();

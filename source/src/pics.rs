@@ -91,9 +91,9 @@ const PORTRAITS: &[(&str, u64)] = &[
 /// roster, and which of them it shows is not settled), the shared grey silhouette, and Kordell's,
 /// which is not fit for a menu.
 /// Off in alpha 2.4: only the real portraits are shown, initials for everyone else.
-// Mandy has no cutout portrait. Keep all other contact photos opt-in.
-fn show_contact(id: &str) -> bool {
-    id == "mandy"
+// No static Mandy switch portrait has been identified. Do not substitute a contact photo.
+fn show_contact(_id: &str) -> bool {
+    false
 }
 #[rustfmt::skip]
 const AVATARS: &[(&str, u64)] = &[
@@ -371,6 +371,7 @@ pub fn load(folder: Option<&Path>, places: impl Iterator<Item = (&'static str, P
         began.elapsed().as_millis()
     )];
     lines.extend(failed.0.iter().map(|(why, n, who)| format!("pictures: {n} {why}: {who}{}", if *n > 5 { ", ..." } else { "" })));
+    lines.push(if get(place("mandy").expect("Mandy is in roster")).is_some() { "pictures: Mandy uses a local portrait override".to_string() } else { "pictures: Mandy switch HUD portrait not identified; initials used (no contact photo). A local mandy.png/jpg override is supported.".to_string() });
     Report { lines, from_game, own: by_hand }
 }
 
@@ -686,9 +687,9 @@ pub mod tests {
     use super::*;
 
     #[test]
-    fn mandy_uses_her_contact_but_vicki_keeps_her_portrait() {
+    fn mandy_does_not_use_contact_but_vicki_keeps_her_portrait() {
         let contacts: Vec<_> = AVATARS.iter().filter(|a| show_contact(a.0)).copied().collect();
-        assert_eq!(contacts, [("mandy", 0x7027_4b59_cd28_5231)]);
+        assert!(contacts.is_empty());
         assert!(PORTRAITS.iter().any(|a| a.0 == "vicki"));
     }
 
@@ -773,7 +774,8 @@ pub mod tests {
         assert!(all_that_have()[place("abel").unwrap()]);
         // The whole, then a line for each of: not a picture (3), too small or too large (2), too
         // many bytes, not a character.
-        assert_eq!(report.lines.len(), 5);
+        assert_eq!(report.lines.len(), 6);
+        assert!(report.lines.last().unwrap().contains("switch HUD portrait not identified"));
     }
 
     #[test]

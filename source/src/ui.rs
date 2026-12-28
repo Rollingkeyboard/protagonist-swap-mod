@@ -289,7 +289,7 @@ fn item_text(item: Item) -> (&'static str, String) {
         Item::Mod => ("Mod", on_off(!settings::restore())),
         Item::Voice => ("Voice", if settings::voice() { settings::voice_label() } else { "Lucia" }.into()),
         Item::MenuKey => ("Menu key", if CAPTURE.load(Relaxed) { "Press a key...".into() } else { settings::menu_key_name() }),
-        Item::RestoreLook => ("Restore Last Look", "Right".into()),
+        Item::RestoreLook => ("Restore Last Look", crate::live_swap::look_label().into()),
         Item::LiveSwap => ("Live Model Swap", crate::live_swap::label().into()),
         Item::OwnBody => ("Own body", on_off(settings::own_body())),
     }
@@ -324,8 +324,8 @@ fn item_help(item: Item) -> String {
                 "The game's own one stays as they are".into()
             }
         }
-        Item::RestoreLook => "Press Right on foot to restore the previous verified outfit for this character and preset.".into(),
-        Item::LiveSwap => "Right: rebuild Lucia as Mandy/Vicki on foot. Left: cancel pending request.".into(),
+        Item::RestoreLook => if crate::live_swap::look_ready() { "Press Right on foot to restore the previous verified outfit for this character and preset." } else { "Requires a compatible ViceHook wardrobe SDK." }.into(),
+        Item::LiveSwap => "Pick Mandy/Vicki, close menu and stand still on dry ground. Right: manual retry. Left: cancel.".into(),
         Item::OwnBody => "Own skeleton after loading. Mandy and Vicki support Live Wardrobe. Partner scenes may break.".into(),
         Item::Mod => if settings::restore() { "Lucia and Jason are as the game has them" } else { "On" }.into(),
         Item::Voice => match settings::voice_label() {
@@ -365,11 +365,13 @@ fn voice_help(on: bool, mod_off: bool, lucia: &str) -> &'static str {
 fn change(item: Item, step: i32) {
     match item {
         Item::Plays(lead) => {
+            if !crate::live_swap::can_pick(lead){return}
             // The lead and the main cast only; from anyone else, to the lead.
             let n = settings::quick(lead) as i32;
             let at = settings::character_index(lead) as i32;
             let to = if at >= n { 0 } else { (at + step).rem_euclid(n) };
             settings::set_character(lead, to as usize);
+            crate::live_swap::picked(lead);
             crate::log(&format!("menu: {} plays as {}", lead_name(lead), settings::character(lead).name));
         }
         Item::Outfit(lead) => {
@@ -846,7 +848,7 @@ impl Draw {
         }
         let top = cards.last().map_or(HEAD_H, |c| c.bottom) + 12;
         // The narrower menu (400 wide, 2026-12-18) wraps a long help line onto a second line.
-        let help = item_help(places[at].0);
+        let help = if crate::copies::warning().is_some() { "Duplicate mod found; see log and restart.".to_owned() } else { item_help(places[at].0) };
         let (mut first, mut second) = (String::new(), String::new());
         for word in help.split(' ') {
             let line = if second.is_empty() && first.is_empty() { word.to_string() } else { format!("{first} {word}") };
@@ -1122,6 +1124,7 @@ pub fn run() {
     // How long each arrow (key or D-pad) has been held, in frames: a held one moves on.
     let mut held = [0u32; 4];
     let mut pad_before: u16 = 0;
+    let mut last_swap_label = crate::live_swap::label();
     let mut shown = false;
     let mut frame = 0u64;
     let mut wheel_hook: *mut core::ffi::c_void = std::ptr::null_mut();
@@ -1164,6 +1167,8 @@ pub fn run() {
         }
         let pad_new = pad & !pad_before;
         pad_before = pad;
+        let runtime_rb = crate::iat::take_portrait_rb();
+        if runtime_rb || (front && pad_new & XINPUT_GAMEPAD_RIGHT_SHOULDER != 0) { crate::wears::portrait_probe(if runtime_rb { "RB observed in runtime input" } else { "RB pressed" }); }
         let pad_on = |b: u16| front && pad_new & b != 0;
         // An arrow held: after a third of a second, one step every third frame. (Left and Right
         // only in the picker.)
@@ -1188,6 +1193,12 @@ pub fn run() {
         let key_is_pickers = picking() && more.contains(&settings::menu_key());
         let toggle = (pressed[0] && !key_is_pickers) || pad_toggle;
         let mut dirty = false;
+        let swap_label = crate::live_swap::label();
+        if swap_label != last_swap_label {
+            crate::log(&format!("BodyMix Lite 2.7.5: Live Model Swap status {last_swap_label} -> {swap_label}"));
+            last_swap_label = swap_label;
+            dirty = true;
+        }
         // The characters' pictures come in one after another.
         let now = pics::ready();
         if now != pictures {
@@ -1247,6 +1258,8 @@ pub fn run() {
             OPEN.store(open, Relaxed);
             if open {
                 pics::start();
+                crate::wears::portrait_probe("menu opened");
+                crate::log(&format!("BodyMix Lite 2.7.6: {} menu opened, lead={}, Live Model Swap={}", settings::menu_key_name(), settings::character(0).id, crate::live_swap::label()));
             }
             PICK.store(0, Relaxed);
             dirty = true;
@@ -1308,8 +1321,11 @@ pub fn run() {
             }
             if pressed[5] || pad_on(XINPUT_GAMEPAD_A) {
                 if let Some((_, i)) = chosen_of(&groups, PICK_AT.load(Relaxed)) {
+                    if crate::live_swap::can_pick(lead){
                     settings::set_character(lead, i);
+                    crate::live_swap::picked(lead);
                     crate::log(&format!("menu: {} plays as {} (picked from the grid)", lead_name(lead), settings::character(lead).name));
+                    }
                 }
                 PICK.store(0, Relaxed);
                 dirty = true;

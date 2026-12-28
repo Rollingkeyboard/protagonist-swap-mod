@@ -18,6 +18,19 @@
 //! nothing is done when he wears no character.
 
 use std::sync::Mutex;
+#[path = "compat_look.rs"]
+mod compat_look;
+#[path = "scene_wardrobe.rs"]
+mod scene_wardrobe;
+#[path = "native_wardrobe.rs"]
+mod native_wardrobe;
+pub(crate) fn enable_compat_look()->bool{compat_look::enable()}
+pub(crate) fn compat_look_tick(){if !compat_look::frame_backend(){compat_look::tick()}}
+#[cfg(all(feature="bodymix",not(test)))]
+pub(crate) fn enable_native_frame_look()->bool{
+    let base=BASE.load(Relaxed);
+    crate::lmb_native_image(base)&&compat_look::enable_frame()
+}
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use crate::hook::{self, Patch, Regs};
@@ -388,9 +401,6 @@ impl Lead {
         };
         // SAFETY: the 16 bytes of ours for this lead's look, written on the game's own thread.
         unsafe { std::ptr::copy_nonoverlapping(new.as_ptr(), look as *mut u8, 12) };
-        if key == VICKI_KEY && self.index == 0 {
-            prepare_vicki(other.number, count);
-        }
         self.skin_worn.store(skin.is_some(), Relaxed);
         if skin.is_none() {
             ask_files(self.number.load(Relaxed) as u32, look);
@@ -868,12 +878,19 @@ impl Lead {
     /// `appearance`: the look picked, unless what is asked for is that look, one of the
     /// character's own ordinary looks (the game's own ped of that character keeps its looks),
     /// or a single piece the game adds.
-    fn body_worn(&self, appearance: u64, ped: u64, wrapper: bool) -> Option<u64> {
+    fn body_worn(&self, appearance: u64, ped: u64, wrapper: bool, caller:u64) -> Option<u64> {
         let look = self.look.load(Relaxed) as u64;
         if look == 0 || appearance < 0x1_0000 {
             return None;
         }
+        let player=(ped>=0x10000&&ped==local_player()).then_some(ped);
+        let personal=player.filter(|_|caller.wrapping_sub(BASE.load(Relaxed)as u64)!=BUILD_DRESS_CALLER);
         if mem::u64(appearance as usize) == mem::u64(look as usize) {
+            // The selected preset is not a fresh tattoo choice. If the game
+            // falls back to it, use the same preset with the removed tattoos off.
+            if personal.is_some() && native_wardrobe::active(self){
+                if let Some(masked)=scene_wardrobe::masked_preset(self,look,personal,true){return Some(masked)}
+            }
             if self.live_wardrobe() && ped != 0 && ped == local_player() {
                 wardrobe_event(self.other.load(Relaxed), 2);
             }
@@ -881,8 +898,51 @@ impl Lead {
         }
         let kind = mem::u8(appearance as usize + 8)? & 0xf;
         let filed = mem::u32(appearance as usize + 4)?;
+        if native_wardrobe::active(self) {
+            // Native kind 1 is an incremental item (including pickup, tattoo, etc).
+            // A normal NPC of the same model is never a reason to replace its outfit.
+            if kind==1{return None}
+            if kind==4 && filed as usize==self.filed.load(Relaxed){
+                if personal.is_some(){return scene_wardrobe::masked_preset(self,look,personal,true)}
+                return None
+            }
+            if kind==3 || kind==4 {
+                let parts=look_pieces(appearance).unwrap_or_default();
+                if built_live_parts(self.other.load(Relaxed),&parts) || native_wardrobe::valid(self.other.load(Relaxed),&parts) {
+                    if personal.is_some() && native_wardrobe::contains_originals(self.other.load(Relaxed),&parts){
+                        if let Some(clean)=scene_wardrobe::clean_exact(self,appearance,&parts,personal,true){return Some(clean)}
+                    }
+                    native_wardrobe::observe_direct(self,appearance,ped,caller,kind,&parts);
+                    native_wardrobe::report_pass(self,appearance,ped,&parts);
+                    if ped!=0 && ped==local_player(){scene_wardrobe::observe_player(self,&parts);wardrobe_event(self.other.load(Relaxed),3);}
+                    return None;
+                }
+                if (ped!=0 && ped==local_player()) || scripted_activity()==Some(true) {
+                    if let Some(p)=scene_wardrobe::replacement(self,appearance,true,personal){return (p!=appearance).then_some(p)}
+                }
+                // Only the actual player is eligible for a new live adaptation, and
+                // the incoming request itself must contain a recognised body/outfit.
+                if ped!=0 && ped==local_player(){
+                    if let Some(p)=scene_wardrobe::native_replacement(self,appearance,&parts,personal){return (p!=appearance).then_some(p)}
+                    native_wardrobe::report_unfit(self,appearance,&parts);
+                    // Unknown/invalid player requests use the old safe guard, not arbitrary NPC edits.
+                } else if scripted_activity()!=Some(true) && wardrobe_target(ped,local_player(),wrapper).is_none(){return None}
+            }
+        }
+        if (ped!=0 && ped==local_player()) || scripted_activity()==Some(true) {if let Some(p)=scene_wardrobe::replacement(self,appearance,true,personal){return if p==appearance{None}else{Some(p)};}}
         if kind == 1 || (kind == 4 && filed as usize == self.filed.load(Relaxed)) {
             return None;
+        }
+        // A mission/cutscene may dress the non-controlled lead. Pass only a fully
+        // validated composed look for their own body; never pass Lucia-only components.
+        if kind==3 && self.index==0 && self.live_wardrobe() && scripted_activity()==Some(true) {
+            let key=self.other.load(Relaxed);
+            if matches!(key,MANDY_KEY|VICKI_KEY) && look_pieces(appearance).is_some_and(|p|built_live_parts(key,&p)){
+                if STORY_LOOK_REPORTS.fetch_add(1,Relaxed)<120 {
+                    say(format_args!("BodyMix 2.7.5.2: validated scripted outfit retained on ped={ped:#x} model={key:016x}"));
+                }
+                return None;
+            }
         }
         if kind == 3 && self.live_wardrobe() {
             if let Some(target) = wardrobe_target(ped, local_player(), wrapper) {
@@ -895,15 +955,17 @@ impl Lead {
                         parts.len(), mem::u32(appearance as usize).unwrap_or_default()));
                 }
                 let pass = if vicki {
-                    VICKI_CORE.lock().is_ok_and(|core| vicki_complete(&core, &parts) || vicki_style(&core, &parts))
+                    (native_wardrobe::active(self)&&native_wardrobe::valid(VICKI_KEY,&parts))
+                        || VICKI_CORE.lock().is_ok_and(|core| vicki_complete(&core, &parts) || vicki_style(&core, &parts))
                 } else { mandy_complete(&parts) || mandy_preview(&parts) };
+                if pass && target=="player"{scene_wardrobe::observe_player(self,&parts);}
                 wardrobe_event(self.other.load(Relaxed), if candidate { 1 } else if pass { 3 } else { 2 });
                 if LIVE_REPORTS.fetch_add(1, Relaxed) < 180 || target == "player" {
                     say(format_args!("{} wardrobe {target}: {} parts, {}", if vicki {"Vicki"} else {"Mandy"}, parts.len(),
                         if pass { "live" } else { "preset fallback" }));
                     if vicki {say(format_args!("Vicki wardrobe {target} components: {}",shown(&parts)));}
                 }
-                return if pass { None } else { Some(look) };
+                return if pass { None } else if personal.is_some()&&native_wardrobe::active(self){Some(scene_wardrobe::masked_preset(self,look,personal,true).unwrap_or(look))}else{Some(look)};
             }
         }
         // Test 26 (2026-12-09): a story script that re-dresses the lead over and over (the pendant
@@ -922,6 +984,9 @@ impl Lead {
                     return None;
                 }
             }
+        }
+        if personal.is_some()&&native_wardrobe::active(self){
+            if let Some(masked)=scene_wardrobe::masked_preset(self,look,personal,true){return Some(masked)}
         }
         Some(look)
     }
@@ -1056,12 +1121,15 @@ fn shown(pieces: &[(u32, u32)]) -> String {
 /// count at `+0x4c`, the pairs behind `+0x50`), the state emptied and given back. Kept for the
 /// session by look id and filed hash, and written to the log the first time. `None`: the look
 /// could not be read.
-fn look_pieces(asked: u64) -> Option<Pieces> {
+fn look_pieces(asked: u64) -> Option<Pieces> { look_pieces_min(asked,1) }
+// Streaming scans reject partial cached results; normal callers keep their original policy.
+fn look_pieces_min(asked: u64,min:usize) -> Option<Pieces> {
     let (Some(id), Some(filed)) = (mem::u32(asked as usize), mem::u32(asked as usize + 4)) else {
         return None;
     };
     if let Ok(seen) = PIECES_SEEN.lock() {
-        if let Some((_, pieces)) = seen.iter().find(|s| s.0 == (id, filed)) {
+        if let Some((_, pieces)) = seen.iter().find(|s| s.0 == (id, filed)
+            && s.1.as_ref().is_some_and(|p|p.len()>=min)) {
             return pieces.clone();
         }
     }
@@ -1115,7 +1183,9 @@ fn look_pieces(asked: u64) -> Option<Pieces> {
         }
     ));
     if let Ok(mut seen) = PIECES_SEEN.lock() {
-        if seen.len() < 4096 {
+        if seen.len() < 4096 && pieces.as_ref().is_some_and(|p| p.len()>=min) {
+            // Replace a partial record after a successful streamed read.
+            seen.retain(|s|s.0!=(id,filed));
             seen.push(((id, filed), pieces.clone()));
         }
     }
@@ -1204,12 +1274,25 @@ unsafe extern "C" fn outfit_entered(regs: *mut Regs) {
     if regs.rcx < 0x1_0000 {
         return;
     }
+    // The proven build-followup path needs only read-only identity checks. Avoid ready_early's
+    // file/skin work before consuming a validated ticket, especially while the UI is building.
+    if regs.ret.wrapping_sub(BASE.load(Relaxed) as u64) == BUILD_DRESS_CALLER {
+        let lead = &LEADS[0];
+        let record = mem::u64(regs.rcx as usize + 0x20);
+        if record.is_some_and(|r|r != 0 && r == lead.other_record.load(Relaxed) as u64)
+            && keep_preview_dress(lead,regs) {
+            portrait_trace("dress (retained)", regs, lead);
+            return;
+        }
+    }
     ready_early();
     let record = mem::u64(regs.rcx as usize + 0x20);
     let Some(lead) = record.and_then(lead_of_record) else {
         // "Body: theirs": a ped of the character's own model, which the lead is built from.
         if let Some(lead) = record.and_then(|r| LEADS.iter().find(|l| l.body_theirs() && r != 0 && l.other_record.load(Relaxed) as u64 == r)) {
-            if let Some(look) = lead.body_worn(regs.rdx, regs.rcx, regs.ret == at(WRAPPER_DRESS_SITE + 5) as u64) {
+            if compat_look::is_replay(regs.rcx,regs.rdx){return;}
+            portrait_trace("dress", regs, lead);
+            if let Some(look) = lead.body_worn(regs.rdx, regs.rcx, regs.ret == at(WRAPPER_DRESS_SITE + 5) as u64, regs.ret) {
                 lead.body_files();
                 wears_said(lead, "body: theirs: dressed in the look picked", regs.rdx, regs.rcx, regs.ret);
                 regs.rdx = look;
@@ -1950,6 +2033,12 @@ fn body_lend(lead: &Lead) {
         ));
         return;
     }
+    let motion_key=lead.other.load(Relaxed);
+    let motion_target=lead.index==0 && crate::motion::supported(motion_key);
+    if motion_target && kept.is_none() {
+        // Capture the character-native group before lending Lucia's compatibility fields.
+        crate::motion::capture(motion_key,other,mem::u32(other+0x1fc).unwrap_or(0),mem::u32(other+0x218).unwrap_or(0));
+    }
     let (brawl, whose) = match settings::moves(lead.index) {
         1 => match Some(LEADS[1 - lead.index].record.load(Relaxed)).filter(|r| *r >= 0x1_0000).and_then(|r| mem::u32(r + RECORD_BRAWL)) {
             Some(b) => (b, "the other lead's"),
@@ -1978,7 +2067,8 @@ fn body_lend(lead: &Lead) {
     let other_kept: Vec<(usize, u32)> = lent[1 - lead.index].as_ref().filter(|l| l.record == other).map(|l| l.extra.clone()).unwrap_or_default();
     let mut extra = Vec::new();
     let mut said = Vec::new();
-    for off in settings::lend_extra() {
+    let extra_offsets=crate::motion::combat_fields(settings::lend_extra(), motion_target && settings::moves(lead.index)==0);
+    for off in extra_offsets {
         if off == RECORD_IDENTITY || off == RECORD_BRAWL || off >= 0x2a0 || off % 4 != 0 {
             continue;
         }
@@ -1991,6 +2081,10 @@ fn body_lend(lead: &Lead) {
         }
     }
     say(format_args!("{}: body: theirs: test 25: {} further words lent: {}", lead.name, said.len(), if said.is_empty() { "none (lend_extra is empty)".to_string() } else { said.join(" ") }));
+    if motion_target && settings::moves(lead.index)==0 {
+        let verified=crate::motion::COMBAT_EXTRA.iter().filter(|off| extra.iter().any(|(e,_)|e==*off)&&mem::u32(other+**off).is_some()&&mem::u32(other+**off)==mem::u32(own+**off)).count();
+        say(format_args!("BodyMix 2.7.7 combat: Lucia brawl={brawl:08x}; ReLove dodge/interaction fields verified {verified}/5"));
+    }
     lent[lead.index] = Some(Lent { record: other, identity: their_identity, brawl: their_brawl, extra, when: std::time::Instant::now() });
 }
 
@@ -2081,7 +2175,27 @@ unsafe extern "C" fn build_entered(regs: *mut Regs) {
         body_lend(lead);
         wears_said(lead, "body: theirs (experimental): built from the character's own model, in the look picked", regs.rdx, 0, regs.ret);
         regs.rcx = (regs.rcx & !u64::from(NO_MODEL)) | other;
-        if look != 0 {
+        portrait_trace("build", regs, lead);
+        if native_wardrobe::active(lead) {
+            let kind=mem::u8(regs.rdx as usize+8).unwrap_or(0)&15;
+            if matches!(kind,3|4) {
+                let parts=look_pieces(regs.rdx).unwrap_or_default();
+                if built_live_parts(lead.other.load(Relaxed),&parts)||native_wardrobe::valid(lead.other.load(Relaxed),&parts){
+                    if native_wardrobe::contains_originals(lead.other.load(Relaxed),&parts){
+                        if let Some(clean)=scene_wardrobe::clean_exact(lead,regs.rdx,&parts,None,false){regs.rdx=clean;return;}
+                    }
+                    native_wardrobe::report_pass(lead,regs.rdx,0,&parts);return;
+                }
+                if let Some(p)=scene_wardrobe::replacement(lead,regs.rdx,false,None){regs.rdx=p;return;}
+                if lucias_body(&parts){native_wardrobe::queue(lead,regs.rdx);}
+                native_wardrobe::report_unfit(lead,regs.rdx,&parts);
+            }
+        }
+        if let Some(p)=scene_wardrobe::replacement(lead,regs.rdx,false,None){regs.rdx=p;return;}
+        if look != 0 && !keep_live_build(lead, regs) {
+            // Only a previously prepared, confirmed-BASE preset is eligible
+            // here. Do not compose a new state on a build or render worker.
+            if let Some(masked)=scene_wardrobe::masked_preset(lead,look,None,false){regs.rdx=masked;return}
             regs.rdx = look;
         }
         return;
@@ -2093,11 +2207,135 @@ unsafe extern "C" fn build_entered(regs: *mut Regs) {
     }
 }
 
+/// Keep an already composed wardrobe appearance when the active protagonist is on this model.
+/// The build hook also sees non-UI builds, so reject unknown and incomplete bodies.
+const MANDY_KEY: u64 = 0x9546_0bfd_b390_7738;
+fn built_live_parts(key: u64, parts: &[(u32,u32)]) -> bool {
+    if key == VICKI_KEY {
+        (native_wardrobe::active(&LEADS[0])&&native_wardrobe::valid(key,parts))
+            || VICKI_CORE.lock().is_ok_and(|core| vicki_complete(&core, parts) || vicki_style(&core, parts))
+    } else if key == MANDY_KEY {
+        mandy_complete(parts) || mandy_preview(parts)
+    } else { false }
+}
+// A short-lived, bounded, process-wide ticket. The two engine calls may come from different
+// threads. Never hold our mutex while calling an engine routine; contention fails closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PreviewIdentity {
+    key: u64, preset: usize, player: u64, epoch: usize, id: u32, filed: u32,
+}
+#[derive(Clone, Copy)]
+struct PreviewTicket { identity: PreviewIdentity, issued: std::time::Instant, thread: u32 }
+static PREVIEW_TICKET: Mutex<Option<PreviewTicket>> = Mutex::new(None);
+const BUILD_DRESS_CALLER: u64 = 0x006e_853a;
+fn preview_matches(ticket: PreviewIdentity, requested: PreviewIdentity, target: u64, caller: u64, age: std::time::Duration) -> bool {
+    ticket == requested && target >= 0x10000 && target != requested.player &&
+        requested.player >= 0x10000 && requested.id != 0 && requested.filed != 0 &&
+        caller == BUILD_DRESS_CALLER && age <= std::time::Duration::from_millis(250)
+}
+fn preview_identity(lead: &Lead, appearance: u64, player: u64) -> Option<PreviewIdentity> {
+    if lead.index != 0 || !lead.live_wardrobe() || !lead.body_theirs() || settings::swap_places() ||
+        player < 0x10000 || mem::u64(player as usize + 0x20) != Some(lead.other_record.load(Relaxed) as u64) ||
+        appearance < 0x10000 || mem::u8(appearance as usize + 8)? & 0xf != 3 { return None; }
+    let key = lead.other.load(Relaxed);
+    if !matches!(key, MANDY_KEY | VICKI_KEY) { return None; }
+    Some(PreviewIdentity { key, preset: settings::look(0), player, epoch: WARDROBE_BUILD.load(Relaxed),
+        id: mem::u32(appearance as usize)?, filed: mem::u32(appearance as usize + 4)? })
+}
+static DRESS_PROBE_LINES: AtomicUsize = AtomicUsize::new(0);
+fn keep_preview_dress(lead: &Lead, regs: &Regs) -> bool {
+    let caller = regs.ret.wrapping_sub(BASE.load(Relaxed) as u64);
+    if caller != BUILD_DRESS_CALLER { return false; }
+    let player = local_player();
+    if regs.rcx == player { return false; }
+    let requested = preview_identity(lead, regs.rdx, player);
+    let Ok(mut slot) = PREVIEW_TICKET.try_lock() else { return false; };
+    let ticket = *slot;
+    let age = ticket.map(|t| t.issued.elapsed());
+    let kept = requested.zip(ticket).is_some_and(|(r,t)| preview_matches(t.identity,r,regs.rcx,caller,t.issued.elapsed()));
+    if kept || age.is_some_and(|a|a > std::time::Duration::from_millis(250)) { *slot = None; }
+    drop(slot);
+    let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    if kept || DRESS_PROBE_LINES.fetch_add(1,Relaxed) < 80 {
+        say(format_args!("BodyMix Lite 2.7.5 preview dress: {} request={requested:?} ticket={:?} age_ms={:?} tid={} build_tid={:?} ped={:#x} caller=game+{caller:#x}",
+            if kept {"same validated composed look retained"} else {"not matched; normal guard"}, ticket.map(|t|t.identity), age.map(|a|a.as_millis()), thread, ticket.map(|t|t.thread), regs.rcx));
+    }
+    kept
+}
+
+#[test]
+fn preview_ticket_is_one_path_and_one_identity() {
+    use std::time::Duration;
+    let a = PreviewIdentity { key: MANDY_KEY, preset: 3, player: 0x20000, epoch: 7, id: 12, filed: 13 };
+    assert!(preview_matches(a,a,0x30000,BUILD_DRESS_CALLER,Duration::ZERO));
+    assert!(!preview_matches(a,a,a.player,BUILD_DRESS_CALLER,Duration::ZERO));
+    assert!(!preview_matches(a,a,0x30000,0x19e4ecd,Duration::ZERO));
+    assert!(!preview_matches(a,a,0x30000,BUILD_DRESS_CALLER,Duration::from_millis(251)));
+    assert!(!preview_matches(a,PreviewIdentity { key: VICKI_KEY,..a },0x30000,BUILD_DRESS_CALLER,Duration::ZERO));
+    assert!(!preview_matches(a,PreviewIdentity { epoch: 8,..a },0x30000,BUILD_DRESS_CALLER,Duration::ZERO));
+    assert!(!preview_matches(a,PreviewIdentity { preset: 4,..a },0x30000,BUILD_DRESS_CALLER,Duration::ZERO));
+    assert!(!preview_matches(a,PreviewIdentity { filed: 14,..a },0x30000,BUILD_DRESS_CALLER,Duration::ZERO));
+}
+
+// Input markers are only correlation evidence, not proof of a HUD render or source texture.
+static PORTRAIT_WINDOW: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+static PORTRAIT_LINES: AtomicUsize = AtomicUsize::new(0);
+pub(crate) fn portrait_probe(source: &str) {
+    if let Ok(mut at) = PORTRAIT_WINDOW.try_lock() { *at = Some(std::time::Instant::now()); }
+    PORTRAIT_LINES.store(0, Relaxed);
+    say(format_args!("BodyMix Lite 2.7.5 portrait probe: {source}, lead={} (watching model builds and dress calls for 8s)", settings::character(0).id));
+}
+fn portrait_trace(event: &str, regs: &Regs, lead: &Lead) {
+    if !PORTRAIT_WINDOW.try_lock().is_ok_and(|at| at.is_some_and(|t| t.elapsed() <= std::time::Duration::from_secs(8))) ||
+        PORTRAIT_LINES.fetch_add(1, Relaxed) >= 40 { return; }
+    say(format_args!("portrait probe: {event} lead={} model={:016x} caller=game+{:#x} look={:08x} filed={:08x} kind={} arg={:#x}",
+        lead.name, lead.other.load(Relaxed), regs.ret.wrapping_sub(BASE.load(Relaxed) as u64),
+        mem::u32(regs.rdx as usize).unwrap_or(0), mem::u32(regs.rdx as usize+4).unwrap_or(0),
+        mem::u8(regs.rdx as usize+8).unwrap_or(0)&0xf, regs.rcx));
+}
+static BUILD_LOOK_REPORTS: AtomicUsize = AtomicUsize::new(0);
+static STORY_LOOK_REPORTS: AtomicUsize = AtomicUsize::new(0);
+fn keep_live_build(lead: &Lead, regs: &Regs) -> bool {
+    let key = lead.other.load(Relaxed);
+    if lead.index != 0 || !lead.live_wardrobe() || !matches!(key, MANDY_KEY | VICKI_KEY) { return false; }
+    let player = local_player();
+    let same_body = player != 0 && mem::u64(player as usize + 0x20) == Some(lead.other_record.load(Relaxed) as u64);
+    let kind = mem::u8(regs.rdx as usize + 8).unwrap_or(0) & 0xf;
+    let parts = if kind==3 && (same_body || scripted_activity()==Some(true)) { look_pieces(regs.rdx) } else { None };
+    let keep = parts.as_ref().is_some_and(|p| built_live_parts(key,p));
+    let ticket = if keep { preview_identity(lead, regs.rdx, player).map(|identity| PreviewTicket {
+        identity, issued: std::time::Instant::now(), thread: unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
+    }) } else { None };
+    if let Ok(mut slot) = PREVIEW_TICKET.try_lock() { *slot = ticket; }
+    if BUILD_LOOK_REPORTS.fetch_add(1, Relaxed) < 250 {
+        say(format_args!("BodyMix Lite 2.7.5 build appearance: model={key:016x} caller=game+{:#x} player={player:#x} same_body={same_body} kind={kind} id={:#x} filed={:#x} pieces={} decision={}",
+            regs.ret.wrapping_sub(BASE.load(Relaxed) as u64), mem::u32(regs.rdx as usize).unwrap_or(0),
+            mem::u32(regs.rdx as usize + 4).unwrap_or(0), parts.as_ref().map_or(0, Vec::len),
+            if keep { "keep game-composed look" } else { "preset fallback" }));
+    }
+    keep
+}
+
+#[test]
+fn build_appearance_rejects_wrong_body() {
+    let mut parts: Pieces = MANDY_COMMON.iter().map(|&id| (id,0x44e21c90)).collect();
+    assert!(built_live_parts(MANDY_KEY,&parts));
+    assert!(!built_live_parts(0,&parts));
+    parts.push((LUCIA_BODY[0],0));
+    assert!(!built_live_parts(MANDY_KEY,&parts));
+}
+
 /// Entry of the make-the-player routine (a session starts): the looks' files are asked for anew.
 unsafe extern "C" fn create_entered(_regs: *mut Regs) {
     if IN_TICK.load(Relaxed) {
         return;
     }
+    scene_wardrobe::reset_session();
+    native_wardrobe::reset();
+    if let Ok(mut s)=VICKI_SCAN.try_lock(){if let Some(s)=s.as_mut(){
+        if !s.done{s.looks.fill(None);s.requested=0;s.cursor=0;s.rounds=0;s.next=std::time::Instant::now()+std::time::Duration::from_secs(1);}
+    }}
+    if let Ok(mut slot) = PREVIEW_TICKET.try_lock() { *slot = None; }
     // Research: the watch on add-a-piece writes its lines anew in each session.
     if let Ok(mut added) = ADDED.lock() {
         added.0 = 0;
@@ -2207,6 +2445,10 @@ unsafe extern "C" fn tick(_regs: *mut Regs) {
     emptied_check();
     guard_tick();
     chain_tick();
+    if compat_look::frame_backend(){compat_look::tick();}
+    vicki_presets_tick();
+    scene_wardrobe::tick();
+    native_wardrobe::tick();
     IN_TICK.store(false, Relaxed);
 }
 
@@ -2562,6 +2804,13 @@ impl Lead {
             s[self.index] = Some(std::time::Instant::now());
         }
         SWITCH_LINES.store(0, Relaxed);
+        if self.index==0 && settings::native_wardrobe() && scene_wardrobe::catalogue_ready() && matches!(to,MANDY_KEY|VICKI_KEY) && settings::supports_live(0) && settings::wardrobe(0)!=Wardrobe::Off {
+            if instant.resets(){self.reset_session(true);}
+            native_wardrobe::reset();
+            if let Ok(mut g)=GUARD.lock(){g[0]=None;}
+            say(format_args!("{head}: native wardrobe keeps current name, saved outfits and per-slot selections; only BASE identity may be adapted after the actual player is ready"));
+            return;
+        }
         if instant == Instant::Off && profiles == Profiles::Off {
             say(format_args!("{head}: instant_wardrobe and wardrobe_profiles are off: nothing done"));
             return;
@@ -3231,6 +3480,7 @@ pub fn research_scan() {
 /// Places the hooks, all at once with the game's other threads held.
 pub fn install(base: usize) -> Result<(), String> {
     BASE.store(base, Relaxed);
+    compat_look::before_hooks();
     // Alpha 2.4 test: the registry's writer and the state reads it uses (no hook of the watch).
     crate::registry::set_base(base);
     crate::watch::set_base(base);
@@ -3262,7 +3512,17 @@ pub fn install(base: usize) -> Result<(), String> {
         Ok(patch) => patches.push(patch),
         Err(why) => say(format_args!("test 12: the hook on dress-from-state was not placed: {why}")),
     }
+    let scene_enabled=match scene_wardrobe::prepare_hooks(base){
+        Ok(mut p)=>{patches.append(&mut p);true}
+        Err(e)=>{say(format_args!("BodyMix 2.7.6 scene hooks disabled: {e}"));false}
+    };
+    let motion_enabled=match crate::motion::prepare_hook(base){
+        Ok(p)=>{patches.push(p);true}
+        Err(e)=>{say(format_args!("BodyMix 2.7.7 motion hook disabled: {e}"));false}
+    };
     hook::write_live(&patches)?;
+    if motion_enabled{crate::motion::enable(base);}
+    if scene_enabled{scene_wardrobe::enable();}
     say(format_args!("{} hooks placed (dress, build, repeat filter, session, every frame; research: add-a-piece, the watch)", patches.len()));
     Ok(())
 }
@@ -3467,7 +3727,7 @@ mod mandy_wardrobe_tests {
 // Do not incorporate fitting-room outfits, player outfits or the extra composed look.
 static VICKI_CORE: Mutex<Pieces> = Mutex::new(Vec::new());
 fn common_vicki(looks: &[Pieces]) -> Pieces {
-    if looks.len()!=15 || looks.iter().any(|l| l.len()<20) { return vec![]; }
+    if looks.len()!=15 || looks.iter().any(|l| !usable_vicki_preset(l)) { return vec![]; }
     let mut core=looks[0].clone();
     core.sort_unstable();
     core.dedup();
@@ -3475,17 +3735,87 @@ fn common_vicki(looks: &[Pieces]) -> Pieces {
     if core.len()<16 || core.iter().all(|p| MANDY_COMMON.contains(&p.0)) {return vec![];}
     core
 }
-fn prepare_vicki(number:u32,count:usize) {
-    let mut looks=Vec::new();
-    if count==15 {
-        for i in 0..count {
-            let (look,_)=look_of(number,i);
-            if let Some(p)=look_pieces(look.as_ptr() as u64) { looks.push(p); }
+// Immutable numbered descriptors only. Like Lead::look, each request uses a
+// stable allocation because the native loader may mutate its descriptor.
+struct VickiScan {
+    number:u32, descriptors:Vec<usize>, looks:Vec<Option<Pieces>>,
+    requested:usize, cursor:usize, next:std::time::Instant, rounds:usize, done:bool,
+}
+static VICKI_SCAN:Mutex<Option<VickiScan>>=Mutex::new(None);
+fn usable_vicki_preset(p:&Pieces)->bool{
+    (20..=128).contains(&p.len()) && p.iter().all(|v|v.0!=0&&v.1!=0)
+        && !lucias_body(p)
+}
+fn vicki_presets_tick(){
+    use std::time::{Duration,Instant};
+    if live_target()!=VICKI_KEY || VICKI_CORE.try_lock().map_or(true,|c|!c.is_empty()){return}
+    let lead=&LEADS[0];let ped=local_player();
+    if ped<0x10000 || mem::u64(ped as usize+0x20)!=Some(lead.other_record.load(Relaxed)as u64)
+        || lead.looks.load(Relaxed)!=15{return}
+    let number=lead.other_number.load(Relaxed)as u32;
+    if number==0{return}
+    let now=Instant::now();
+    let Ok(mut holder)=VICKI_SCAN.try_lock()else{return};
+    if holder.as_ref().is_none_or(|s|s.number!=number){
+        let mut desc=Vec::new();
+        for i in 0..15 {
+            let (raw,filed)=look_of(number,i);
+            if filed==0||u32::from_le_bytes(raw[..4].try_into().unwrap())==0{return}
+            desc.push(raw);
+        }
+        // Fixed, bounded 15 descriptor allocations per model for this process.
+        let descriptors=desc.into_iter().map(|raw|Box::leak(Box::new(raw)).as_ptr() as usize).collect();
+        *holder=Some(VickiScan{number,descriptors,looks:vec![None;15],requested:0,cursor:0,
+            next:now+Duration::from_secs(1),rounds:0,done:false});
+        say(format_args!("Vicki wardrobe: waiting for actual player and streaming 15 native presets"));
+        return
+    }
+    let scan=holder.as_mut().unwrap();
+    if scan.done||now<scan.next{return}
+    scan.next=now+Duration::from_millis(350);
+    if scan.requested<15{
+        // Issue at most 3 native loads per tick, once per numbered preset.
+        let end=(scan.requested+3).min(15);
+        for i in scan.requested..end {ask_files(lead.number.load(Relaxed)as u32,scan.descriptors[i]);}
+        scan.requested=end;
+        if end==15{scan.next=now+Duration::from_secs(1);}
+        return
+    }
+    let before=scan.looks.iter().filter(|p|p.is_some()).count();
+    for _ in 0..3{
+        let i=scan.cursor;scan.cursor=(i+1)%15;
+        if scan.looks[i].is_some(){continue}
+        if let Some(p)=look_pieces_min(scan.descriptors[i]as u64,20).filter(usable_vicki_preset){scan.looks[i]=Some(p);}
+    }
+    let count=scan.looks.iter().filter(|p|p.is_some()).count();
+    if count!=before{say(format_args!("Vicki wardrobe: streamed {count}/15 verified presets"));}
+    if count!=15{
+        if scan.cursor==0{
+            scan.rounds+=1;
+            // Resource loading can be slow; keep the successful reads and
+            // retry only missing ones, with a bounded low-frequency cooldown.
+            if scan.rounds%8==0{
+                say(format_args!("Vicki wardrobe: {count}/15 after {} rounds; no identity or tattoo write; retrying",scan.rounds));
+                scan.next=now+Duration::from_secs(10);
+            }
+        }
+        return
+    }
+    let looks:Vec<Pieces>=scan.looks.iter().flatten().cloned().collect();
+    let core=common_vicki(&looks);
+    say(format_args!("Vicki wardrobe: streamed {count}/15 presets, {} invariant parts: {}",core.len(),shown(&core)));
+    if core.is_empty(){scan.done=true;return}
+    // Leave the previously selected preset untouched except for replacing an
+    // incomplete cache entry with its now-verified native composition.
+    let asked=settings::look(0);
+    if asked<15&&!lead.skin_worn.load(Relaxed){
+        if let Ok(mut worn)=lead.wearing_pieces.try_lock(){*worn=looks[asked].clone();}
+    }
+    if let Ok(mut dest)=VICKI_CORE.try_lock(){
+        if native_wardrobe::record_vicki_presets(&looks,&core){
+            *dest=core;scan.done=true;
         }
     }
-    let core=common_vicki(&looks);
-    say(format_args!("Vicki wardrobe: {}/{} presets, {} invariant parts: {}",looks.len(),count,core.len(),shown(&core)));
-    if let Ok(mut dest)=VICKI_CORE.lock(){ *dest=core; }
 }
 fn vicki_complete(core:&[(u32,u32)],parts:&[(u32,u32)]) -> bool {
     !core.is_empty() && core.iter().all(|p|parts.contains(p))
@@ -3498,6 +3828,10 @@ fn vicki_presets_and_optional_components() {
     let core=common_vicki(&looks);
     assert_eq!(core,base);
     assert!(common_vicki(&looks[..14]).is_empty());
+    let mut incomplete=looks.clone();incomplete[7].clear();
+    assert!(common_vicki(&incomplete).is_empty());
+    incomplete[7]=looks[7][..19].to_vec();
+    assert!(common_vicki(&incomplete).is_empty());
     assert!(!vicki_complete(&[],&base));
     let mut p=base.clone();
     for n in 201..205 {p.push((n,2));assert!(vicki_complete(&core,&p));}
@@ -3522,13 +3856,24 @@ fn selected_body() -> u64 {
     c.key
 }
 
-pub(crate) fn live_target() -> u64 {
-    let key = selected_body();
-    if key == 0 { return 0; }
-    // Mission and activity flags on the supported 1.0.2.1 image only.
+// Only trust the two existing mission/activity flags on the verified game image.
+// Unknown layouts fail closed, including for automatic personal look recovery.
+fn scripted_activity() -> Option<bool> {
+    let mut active=false;
     for (instruction,flag) in [(0x03eb0740usize,0x098f84a8usize),(0x03e95de0,0x09e40e38)] {
-        let Some(disp)=mem::u32(at(instruction+2)) else{return 0};
-        if (instruction as i64+6+disp as i32 as i64)!=flag as i64 || mem::u8(at(flag))!=Some(0){return 0}
+        let disp=mem::u32(at(instruction+2))?;
+        if (instruction as i64+6+disp as i32 as i64)!=flag as i64 {return None;}
+        active|=mem::u8(at(flag))?!=0;
     }
-    key
+    Some(active)
+}
+// Keep the locomotion overlay away from missions and unknown script states.
+pub(crate) fn motion_target()->u64{
+    if settings::restore() || settings::moves(0)!=0 || !settings::native_locomotion() {return 0}
+    let key=selected_body();
+    if key!=0 && scripted_activity()==Some(false){key}else{0}
+}
+pub(crate) fn live_target() -> u64 {
+    let key=selected_body();
+    if key!=0 && scripted_activity()==Some(false) {key}else{0}
 }
