@@ -186,7 +186,7 @@ fn mark(id:Identity){
         if !q.iter().any(|(i,_)|*i==id)&&q.len()<64{q.push((id,Instant::now()));}
     }
 }
-fn loaded(ptr:usize)->bool{
+pub(super) fn loaded(ptr:usize)->bool{
     let f:unsafe extern "C" fn(*const u8)->u8=unsafe{std::mem::transmute(at(LOADED))};
     unsafe{f(ptr as *const u8)!=0}
 }

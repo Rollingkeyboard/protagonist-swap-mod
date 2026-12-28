@@ -201,12 +201,12 @@ struct Made {epoch:u64,key:u64,parts:Pieces,look:Box<Sixteen>,_state:u32}
 static MADE:Mutex<Vec<Made>>=Mutex::new(Vec::new());
 // Build the same kind of composed look as base_skin(). Keep the game state and descriptor
 // alive: the outfit loader can finish asynchronously. Never reuse a state across epochs.
-fn apply(key:u64,ped:u64,epoch:u64,parts:&Pieces)->bool{
-    if safe_player(key)!=Some(ped)||!valid(key,parts){return false}
-    let Ok(mut made)=MADE.try_lock()else{return false};
+fn prepare_appearance(key:u64,ped:u64,epoch:u64,parts:&Pieces)->Option<usize>{
+    if safe_player(key)!=Some(ped)||!valid(key,parts){return None}
+    let mut made=MADE.try_lock().ok()?;
     let index=made.iter().position(|x|x.epoch==epoch&&x.key==key&&x.parts==*parts);
     let idx=if let Some(i)=index{i}else{
-        if made.len()>=32{return false}
+        if made.len()>=32{return None}
         let c=composer();let mut out=Box::new(Sixteen([0;16]));let place=Sixteen([0;16]);let blocks=[[0u8;32];2];
         let (mut state,mut reused)=(0u32,0u8);
         let mut ok=false;
@@ -227,15 +227,117 @@ fn apply(key:u64,ped:u64,epoch:u64,parts:&Pieces)->bool{
             }
             (c.unlock)(c.the_lock);
         }
-        if !ok{log("composer refused or dropped appearance pairs");return false}
+        if !ok{log("composer refused or dropped appearance pairs");return None}
         made.push(Made{epoch,key,parts:parts.clone(),look:out,_state:state});made.len()-1
     };
+    Some(made[idx].look.0.as_ptr()as usize)
+}
+fn dress_exact(key:u64,ped:u64,epoch:u64,ptr:usize,what:&str)->bool{
     if safe_player(key)!=Some(ped)||WARDROBE_BUILD.load(Relaxed)as u64!=epoch{return false}
-    let ptr=made[idx].look.0.as_ptr()as usize;
     REPLAY.store(ptr,Relaxed);
-    let good=LEADS[0].dress_player(ptr,"LMB last known good");
+    let good=LEADS[0].dress_player(ptr,what);
     REPLAY.store(0,Relaxed);
     good
+}
+fn apply(key:u64,ped:u64,epoch:u64,parts:&Pieces)->bool{
+    let Some(ptr)=prepare_appearance(key,ped,epoch,parts)else{return false};
+    dress_exact(key,ped,epoch,ptr,"LMB last known good")
+}
+
+// Explicit user preset transaction. No permanent polling/restore, registry
+// writes, NPC rebuild, transform writes or fallback to an unvalidated outfit.
+const PRESET_DEADLINE:Duration=Duration::from_secs(10);
+const PRESET_RETRY:Duration=Duration::from_millis(800);
+const PRESET_TRIES:u8=3;
+struct PresetRequest {
+    key:u64,index:usize,epoch:u64,until:Instant,next:Instant,
+    ped:u64,before:Option<Pieces>,expected:Option<Pieces>,ptr:usize,tries:u8,accepted:bool,
+}
+static PRESET:Mutex<Option<PresetRequest>>=Mutex::new(None);
+fn preset_log(s:&str){crate::log(&format!("BodyMix 2.7.8.8 Live Preset: {s}"));}
+pub(super) fn queue_preset(key:u64,index:usize){
+    let now=Instant::now();
+    if let Ok(mut pending)=PRESET.try_lock(){
+        *pending=Some(PresetRequest{key,index,epoch:WARDROBE_BUILD.load(Relaxed)as u64,
+            until:now+PRESET_DEADLINE,next:now,ped:0,before:None,expected:None,ptr:0,tries:0,accepted:false});
+        preset_log(&format!("queued model={key:016x} preset={index}; native wardrobe remains on"));
+    }
+}
+fn preset_matches(q:&PresetRequest,key:u64,index:usize,epoch:u64,now:Instant)->bool{
+    q.key==key&&q.index==index&&q.epoch==epoch&&now<q.until
+}
+fn preset_pending()->bool{PRESET.try_lock().is_ok_and(|q|q.is_some())}
+pub(super) fn preset_tick(){
+    if !cfg!(feature="bodymix"){return}
+    let Ok(mut pending)=PRESET.try_lock()else{return};
+    let Some(mut q)=pending.take()else{return};
+    let now=Instant::now();
+    if !preset_matches(&q,settings::character(0).key,settings::look(0),WARDROBE_BUILD.load(Relaxed)as u64,now)
+        ||!settings::native_wardrobe()||settings::wardrobe(0)==Wardrobe::Off||settings::restore(){
+        preset_log(&format!("expired or superseded preset={}; no recovery write",q.index));return
+    }
+    if !scene_wardrobe::catalogue_ready(){
+        preset_log("unsupported composer; game appearance left unchanged");return
+    }
+    let Some(ped)=safe_player(q.key)else{*pending=Some(q);return};
+    if q.ped!=0&&q.ped!=ped{preset_log("player changed; request cancelled");return}
+    if now<q.next{*pending=Some(q);return}
+    q.next=now+PRESET_RETRY;
+    if q.expected.is_none(){
+        let lead=&LEADS[0];
+        // Read actual worn parts, not a descriptor chosen by the menu.
+        let Some(current)=capture(ped).filter(|p|valid(q.key,p))else{*pending=Some(q);return};
+        let Some(preset)=lead.wearing_pieces.try_lock().ok().and_then(|p|normalize(p.clone()))else{*pending=Some(q);return};
+        let Some(expected)=native_wardrobe::preset_with_tattoos(q.key,&preset,&current).and_then(normalize)else{*pending=Some(q);return};
+        q.ped=ped;
+        q.before=Some(current);
+        q.expected=Some(expected);
+        preset_log(&format!("validated preset={} and current tattoo variants",q.index));
+    }
+    let expected=q.expected.as_ref().unwrap();
+    // Only a real player copy/readback can report success.
+    let Some(actual)=capture(ped).filter(|p|valid(q.key,p))else{*pending=Some(q);return};
+    if &actual==expected{
+        scene_wardrobe::observe_player(&LEADS[0],expected);
+        wardrobe_event(q.key,3);
+        preset_log(&format!("verified model={:016x} preset={} pairs={} attempts={}; native wardrobe retained",q.key,q.index,expected.len(),q.tries));return
+    }
+    // A native change while streaming supersedes an explicit preset which has
+    // not yet been taken. Do not overwrite a shop purchase or story change.
+    if !q.accepted&&q.before.as_ref()!=Some(&actual){
+        preset_log("native appearance changed during preparation; request cancelled");return
+    }
+    if q.ptr==0{
+        let Some(ptr)=prepare_appearance(q.key,ped,q.epoch,expected)else{*pending=Some(q);return};
+        q.ptr=ptr;
+        // Unlike the old Lucia-model-only request, stream the immutable
+        // composed outfit for the actual Mandy/Vicki model.
+        ask_files(LEADS[0].other_number.load(Relaxed)as u32,ptr);
+        preset_log(&format!("preloaded preset={} for own model",q.index));
+        *pending=Some(q);return
+    }
+    // Once accepted, wait for readback; do not repeatedly overwrite a new
+    // shop selection. A refused request may be retried up to PRESET_TRIES.
+    if q.accepted{*pending=Some(q);return}
+    if q.tries>=PRESET_TRIES{
+        preset_log(&format!("preset={} refused after {} attempts; not verified",q.index,q.tries));return
+    }
+    if !scene_wardrobe::loaded(q.ptr){*pending=Some(q);return}
+    q.tries+=1;
+    q.accepted=dress_exact(q.key,ped,q.epoch,q.ptr,"BodyMix live preset");
+    preset_log(&format!("preset={} attempt={} accepted={}",q.index,q.tries,q.accepted));
+    *pending=Some(q);
+}
+#[test]
+fn preset_scope_rejects_stale_selection_epoch_and_timeout(){
+    let now=Instant::now();
+    let q=PresetRequest{key:MANDY_KEY,index:4,epoch:8,until:now+PRESET_DEADLINE,next:now,
+        ped:0,before:None,expected:None,ptr:0,tries:0,accepted:false};
+    assert!(preset_matches(&q,MANDY_KEY,4,8,now));
+    assert!(!preset_matches(&q,VICKI_KEY,4,8,now));
+    assert!(!preset_matches(&q,MANDY_KEY,5,8,now));
+    assert!(!preset_matches(&q,MANDY_KEY,4,9,now));
+    assert!(!preset_matches(&q,MANDY_KEY,4,8,q.until));
 }
 // The registry already exposes the slot of each component. The slot table's
 // flag partitions BASE/body-side pieces from clothing-side pieces. Do not infer
@@ -356,7 +458,7 @@ struct Tracker{
 static TRACK:Mutex<Option<Tracker>>=Mutex::new(None);
 fn log(s:&str){crate::log(&format!("BodyMix Lite 2.7.8.7 LMB wardrobe: {s}"));}
 pub(super) fn tick(){
-    if !ENABLED.load(Relaxed){return}
+    if !ENABLED.load(Relaxed)||preset_pending(){return}
     let key=wardrobe_model();let Some(ped)=safe_player(key)else{return};
     let native=settings::native_wardrobe();let now=Instant::now();let look=settings::look(0);let epoch=WARDROBE_BUILD.load(Relaxed)as u64;let events=style_events(key==VICKI_KEY);
     let Ok(mut guard)=TRACK.try_lock()else{return};let t=guard.get_or_insert_with(Tracker::default);

@@ -71,6 +71,38 @@ pub(super) fn record_vicki_presets(looks:&[Pieces],core:&Pieces)->bool{
 }
 fn raw_clean_candidates(key:u64)->Option<&'static [u32]>{match key{
     MANDY_KEY=>Some(&MANDY_TATTOOS),VICKI_KEY=>Some(&VICKI_TATTOOS),_=>None}}
+// A numbered preset changes style, not tattoo ownership. Retain exact current
+// catalogue tattoo variants, and strip only the originals independently approved
+// by Clean Body. Never infer removal merely from the tattoo category.
+fn preset_tattoos(preset:&Pieces,current:&Pieces,approved:&[u32],slot:impl Fn(u32)->Option<u32>)->Pieces{
+    let is_tattoo=|id|slot(id).is_some_and(tattoo_slot);
+    let mut out:Pieces=preset.iter().filter(|p|!approved.contains(&p.0)&&!is_tattoo(p.0)).copied().collect();
+    for &p in current{
+        if !approved.contains(&p.0)&&is_tattoo(p.0)&&!out.contains(&p){out.push(p);}
+    }
+    out
+}
+pub(super) fn preset_with_tattoos(key:u64,preset:&Pieces,current:&Pieces)->Option<Pieces>{
+    // Wait for the existing runtime catalogue proof. An unclassified original
+    // must not be silently restored or removed by an unverified preset dress.
+    let approved=cleaned_ids(key)?;
+    let mut out=preset_tattoos(preset,current,approved,scene_wardrobe::slot_of);
+    // Preserve exact presence/absence for any known original not approved for
+    // automatic removal, including non-catalogue originals.
+    for &id in raw_clean_candidates(key)?{
+        out.retain(|p|p.0!=id);
+        if !approved.contains(&id){out.extend(current.iter().filter(|p|p.0==id).copied());}
+    }
+    if !valid(key,&out){return None}
+    Some(out)
+}
+#[test]
+fn preset_tattoo_selection_preserves_purchased_variants_not_originals(){
+    let preset=vec![(1,7),(2,8),(3,9),(4,1)];
+    let worn=vec![(1,7),(2,10),(5,11),(6,12)];
+    let slot=|id|match id{1|2|3|5=>Some(0x312f_a0f1),_=>None};
+    assert_eq!(preset_tattoos(&preset,&worn,&[1],slot),vec![(4,1),(2,10),(5,11)]);
+}
 fn clean_allowed(key:u64)->bool{
     let lead=&LEADS[0];let ped=local_player();
     active(lead)&&live_target()==key&&ped>=0x10000&&matches!(key,MANDY_KEY|VICKI_KEY)

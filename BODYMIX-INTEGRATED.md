@@ -1,4 +1,14 @@
-# BodyMix Lite 2.7.8.7 — native wardrobe and Clean Body
+# BodyMix Lite 2.7.8.8 — native live preset selection
+
+An incremental fix on the 3.1.1 integration. In a 2.7.8.7 Darner session the game explicitly refused the raw Vicki outfit 5 and 7 DRESS calls, even though their selected indices changed. Model identity verification alone did not certify the outfit.
+
+- In free roam with Own Body and Live Wardrobe on, select a numbered Mandy or Vicki Outfit with the usual arrows. The native wardrobe remains on. The same-model selection queues an exact composed appearance, streams it for the actual model, and verifies the worn component/variant pairs after the engine accepts it. No save reload or ped rebuild is requested.
+- The one-shot transaction reconciles the existing Clean Body catalogue approval and carries existing purchased tattoo variants forward. It abandons stale requests when the model, player, selection, build epoch or native appearance changes. It waits at most ten seconds and attempts DRESS at most three times when refused, never repeatedly forcing an accepted appearance.
+- The native shop, wardrobe and save paths remain authoritative. The explicit preset does not directly write native registry slots, inventory or saves. A later native outfit choice may legitimately replace it. With Live Wardrobe off, unsupported models, or the extra Base Skin option, upstream behavior is unchanged.
+- Look for `BodyMix 2.7.8.8 Live Preset` in protagonist-swap.log. Only `verified model=...` reports success; queued, preloaded, accepted, cancelled, refused or expired do not prove the visible result. In-game validation on both runners remains required.
+
+## Previous integrated release
+\r\n# BodyMix Lite 2.7.8.7 — native wardrobe and Clean Body
 
 This upstream integration merges BodyMix Lite 2.7.8.7 with Protagonist Swap 3.1.1. The optional native bridge uses the `bodymix` feature. The default menu key is PageDown with the feature enabled, PageUp without it (existing settings may override either). Darner Native and Larp More Better support remains in the source; runtime behavior can vary by runner and build. The optional Mandy and Vicki voice packs remain external and are not part of this source update.
 

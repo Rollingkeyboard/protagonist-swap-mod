@@ -454,7 +454,7 @@ impl Lead {
     /// After a change of the character or of the look, or the mod turned on: the look asked
     /// for is taken into the same 16 bytes, its files asked for, and the player dressed in it.
     /// Whether the look was put in place (alpha 2.4 test: the instant wardrobe follows only then).
-    fn put_on(&self) -> bool {
+    fn put_on(&self, deferred: bool) -> bool {
         if !self.wearing() {
             return false;
         }
@@ -492,6 +492,11 @@ impl Lead {
             if skin.is_some() { ", the base skin" } else { "" }
         ));
         // A look just made is at times not taken in the same frame: asked again for a while.
+        if deferred && skin.is_none() {
+            self.skin_retry.store(0,Relaxed);
+            compat_look::queue_preset(self.other.load(Relaxed),index);
+            return true;
+        }
         let dressed = self.dress_player(look, if skin.is_some() { "the base skin" } else { "the other look" });
         self.skin_retry.store(if skin.is_some() && !dressed { 60 } else { 0 }, Relaxed);
         true
@@ -2427,7 +2432,13 @@ unsafe extern "C" fn tick(_regs: *mut Regs) {
                 picture_burst(who);
             }
             if lead.wearing() {
-                let dressed = lead.put_on();
+                let deferred = from==to && before.1!=now.1 && lead.index==0
+                    && cfg!(feature="bodymix") && settings::native_wardrobe()
+                    && settings::supports_live(0) && lead.live_wardrobe()
+                    && now.1<lead.looks.load(Relaxed);
+                // Never fall through to an unverified raw dress when the native
+                // preset transaction was selected, even if the composer is unavailable.
+                let dressed = lead.put_on(deferred);
                 if from != to {
                     // Not dressed: what they had is still kept, nothing is written.
                     lead.switched(from, to, outgoing, dressed);
@@ -2445,6 +2456,7 @@ unsafe extern "C" fn tick(_regs: *mut Regs) {
     emptied_check();
     guard_tick();
     chain_tick();
+    compat_look::preset_tick();
     if compat_look::frame_backend(){compat_look::tick();}
     vicki_presets_tick();
     scene_wardrobe::tick();

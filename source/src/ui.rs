@@ -336,6 +336,9 @@ fn item_text(item: Item) -> (&'static str, String) {
 fn item_help(item: Item) -> String {
     match item {
         Item::Plays(lead) => format!("Who {} looks like, everywhere in the game", lead_name(lead)),
+        Item::Outfit(lead) if cfg!(feature="bodymix") && settings::supports_live(lead)
+            && settings::native_wardrobe() && settings::wardrobe(lead)!=Wardrobe::Off =>
+            "Choose a native preset in free roam; Live Wardrobe stays on".into(),
         Item::Outfit(lead) => match outfits(lead) {
             0 => format!("One of {}'s own outfits", short_name(lead)),
             n => format!("One of {}'s own {n} outfits", short_name(lead)),

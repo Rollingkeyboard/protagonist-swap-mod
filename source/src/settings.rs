@@ -753,7 +753,12 @@ fn apply(text: &str) -> bool {
 pub fn set_look(lead: usize, n: usize) {
     let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
     LOOK[lead].store(n.min(63), Relaxed);
-    WARDROBE[lead].store(0, Relaxed);
+    // An explicit numbered own-body preset in BodyMix is a one-shot dress,
+    // not a switch away from the native wardrobe. Other modes keep upstream semantics.
+    if !(cfg!(feature="bodymix") && native_wardrobe() && supports_live(lead)
+        && wardrobe(lead)!=Wardrobe::Off && n<crate::wears::looks(lead)) {
+        WARDROBE[lead].store(0, Relaxed);
+    }
     save();
 }
 
