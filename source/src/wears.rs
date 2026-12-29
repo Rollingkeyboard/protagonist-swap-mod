@@ -890,6 +890,11 @@ impl Lead {
         }
         let player=(ped>=0x10000&&ped==local_player()).then_some(ped);
         let personal=player.filter(|_|caller.wrapping_sub(BASE.load(Relaxed)as u64)!=BUILD_DRESS_CALLER);
+        // The original native DRESS can occur before the next frame/tick.
+        // Check the exact current scripted registry state before any preset
+        // or Clean Body descriptor substitution.
+        if player.is_some()&&native_wardrobe::active(self)
+            &&scene_wardrobe::pass_current_native(self,appearance,ped){return None;}
         if mem::u64(appearance as usize) == mem::u64(look as usize) {
             // The selected preset is not a fresh tattoo choice. If the game
             // falls back to it, use the same preset with the removed tattoos off.
@@ -2651,7 +2656,6 @@ fn note_presets() {
                 .collect(),
         );
     }
-    PRESETS_DUE.store(false, Relaxed);
     let fp = crate::profile::fingerprint(all_slots.iter().map(|s| (s.name, s.a, s.b, s.pieces.as_deref().unwrap_or_default())));
     crate::profile::set_fingerprint(fp);
     say(format_args!("profile: this session started from registry {fp:016x}"));
@@ -2670,6 +2674,7 @@ fn note_presets() {
     }
     if let Ok(mut p) = PRESETS.lock() {
         *p = notes;
+        PRESETS_DUE.store(false, Relaxed);
     }
 }
 

@@ -236,7 +236,7 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
         GetCurrentProcessId()
     ));
     #[cfg(feature="bodymix")]
-    log("BodyMix Lite 2.7.8.9 Native Wardrobe + Clean Body + Live Preset + scoped Native Scene (PageDown default)");
+    log("BodyMix Lite 2.7.8.10 Native Wardrobe + Clean Body + Live Preset + early native scene handoff (PageDown default)");
     // One line that says where this runs and which game folder the voice will use.
     let (game_dir, game_dir_from) = voice::game_dir_for_log();
     log(&format!(

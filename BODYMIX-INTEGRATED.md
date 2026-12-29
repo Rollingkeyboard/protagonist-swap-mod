@@ -1,3 +1,15 @@
+# BodyMix Lite 2.7.8.10 — early native scene handoff
+
+Darner runtime logs from 2026-12-28 show that the game's DRESS request preceded the scene-slot tick by 441 ms for Vicki and 642 ms for Mandy. Vicki's 27-pair request was rejected by the ordinary identity guard; Mandy's 33-pair request took the tattoo-clean composer path while its substitute was not loaded.
+
+- Consult the game's current scripted wardrobe slot at DRESS entry using memory-only reads and name flags previously validated on the game thread. Require exact pair-set equality, stable readback, the selected body, the actual player, and the same session.
+- Keep the native descriptor unchanged when this proof succeeds. The Vicki-specific observed omission is allowed only in this path after verifying the remaining body identity; it is not treated as a known cosmetic or added back. All ordinary preview and wardrobe guards remain in force.
+- Preserve the already-approved original tattoo ID checks and native worn-item removal, with a limited scene-scoped Mandy recheck. Do not write to current outfit slots, purchase inventory or save files.
+- Pause explicit preset replay and personal backup/restore during the verified scene. No forced scene outfit or custom activity script. The game continues to manage the outfit on exit.
+- Inspect `BodyMix 2.7.8.10 Native Scene: early exact native DRESS passed` and existing Clean Body readbacks. The real game timing and appearance must still be tested on both runners.
+
+## Previous release
+
 # BodyMix Lite 2.7.8.9 — native temporary scene outfits
 
 The existing native wardrobe operates on the game's BASE plus its primary current named outfit. Previously, the full-outfit coverage guard and the kind-4 same-model preset fallback could reject deliberate native costumes with different coverage (for example, a bathing activity). This update uses the existing engine wardrobe registry, scene-ready actor/collection event, composer, streaming and DRESS routines. It adds no special clothing assets or custom shower script.

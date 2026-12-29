@@ -139,7 +139,7 @@ const READY_FOR:Duration=Duration::from_secs(20);
 const NAMED_FOR:Duration=Duration::from_secs(2);
 const SPECIAL_FOR:Duration=Duration::from_secs(60);
 fn native_scene_log(args:std::fmt::Arguments){
-    if SCENE_REPORTS.fetch_add(1,Relaxed)<180{say(format_args!("BodyMix 2.7.8.9 Native Scene: {args}"));}
+    if SCENE_REPORTS.fetch_add(1,Relaxed)<180{say(format_args!("BodyMix 2.7.8.10 Native Scene: {args}"));}
 }
 fn scene_scope(lead:&Lead)->Option<SceneScope>{
     if !cfg!(feature="bodymix")||!native_wardrobe::active(lead)||scripted_activity().is_none(){return None}
@@ -155,7 +155,67 @@ fn current_named(lead:&Lead)->Option<NamedScene>{
     let live=crate::registry::read_slot(crate::registry::LUCIA_ID,n.name)?;
     (same_clothes(&n.pairs,&live)&&current_name()==Some(n.name)).then_some(n)
 }
-// Only the game's tick calls name_flag or reads the slot state. The cached
+// The DRESS hook can precede the slower every-frame callback. The names'
+// flags were evaluated by the game's own registry on the game thread at
+// session start. Re-read only the current slot's memory here, not a game
+// routine, and do not authorize a cached/inactive or merely similar outfit.
+fn known_scripted(name:u32)->bool{
+    if name==0||PRESETS_DUE.load(Relaxed){return false}
+    let known=PRESETS.try_lock().is_ok_and(|p|p[0].as_ref().is_some_and(|notes|
+        notes.iter().any(|n|n.name==name&&n.flag==1)));
+    known&&!PRESETS_DUE.load(Relaxed)
+}
+fn scene_pairs_sane(p:&Pieces)->bool{
+    !p.is_empty()&&p.len()<=128&&p.iter().enumerate().all(|(i,v)|
+        v.0!=0&&v.1!=0&&!p[..i].iter().any(|x|x.0==v.0))
+}
+fn same_native_request(slot:&Pieces,source:&Pieces)->bool{
+    scene_pairs_sane(slot)&&scene_pairs_sane(source)&&same_clothes(slot,source)
+}
+fn early_named(lead:&Lead,scope:SceneScope)->Option<NamedScene>{
+    let name=current_name()?;
+    if !known_scripted(name){return None}
+    let pairs=crate::registry::read_slot(crate::registry::LUCIA_ID,name)?;
+    if !scene_pairs_sane(&pairs)||current_name()!=Some(name)||scene_scope(lead)!=Some(scope){return None}
+    let live=crate::registry::read_slot(crate::registry::LUCIA_ID,name)?;
+    if !same_native_request(&pairs,&live)||current_name()!=Some(name)||scene_scope(lead)!=Some(scope){return None}
+    let mut lock=NAMED.try_lock().ok()?;
+    let serial=lock.as_ref().filter(|n|n.scope==scope&&n.name==name&&same_native_request(&n.pairs,&pairs))
+        .map_or_else(||SCENE_SERIAL.fetch_add(1,Relaxed),|n|n.serial);
+    let n=NamedScene{scope,serial,name,pairs,seen:Instant::now()};
+    *lock=Some(n.clone());
+    Some(n)
+}
+// This is a native same-model DRESS, not a new appearance composition. Permit
+// only the exact current scripted state on the actual controlled protagonist.
+// The ordinary identity and preview guards are unchanged. Non-current and
+// partial registry slots cannot satisfy the exact-state proof.
+pub(super) fn pass_current_native(lead:&Lead,appearance:u64,ped:u64)->bool{
+    if !cfg!(feature="bodymix")||appearance<0x10000||managed_descriptor(appearance){return false}
+    let Some(scope)=scene_scope(lead).filter(|s|s.ped==ped)else{return false};
+    let Some(named)=early_named(lead,scope).filter(|n|n.pairs.len()>=16)else{return false};
+    let Some(source)=look_pieces_min(appearance,16)else{return false};
+    if !same_native_request(&named.pairs,&source)||!native_wardrobe::scene_identity(scope.key,&source){
+        if SCENE_REPORTS.load(Relaxed)<180{
+            native_scene_log(format_args!("current-slot request not exact or identity unverified slot={:08x} pairs={}/{}; fallback unchanged",named.name,named.pairs.len(),source.len()));
+        }
+        return false
+    }
+    // Recheck the current slot after descriptor extraction, including a
+    // readback of its exact pairs. Never substitute a new descriptor here.
+    let Some(live)=crate::registry::read_slot(crate::registry::LUCIA_ID,named.name)else{return false};
+    if !same_native_request(&source,&live)||current_name()!=Some(named.name)||scene_scope(lead)!=Some(scope){return false}
+    let Ok(mut active)=SPECIAL.try_lock()else{return false};
+    *active=Some((scope,Some(named.name),Instant::now()+SPECIAL_FOR));
+    native_scene_log(format_args!("early exact native DRESS passed slot={:08x} model={:016x} pairs={} clean-check={}; original descriptor unchanged",
+        named.name,scope.key,source.len(),native_wardrobe::contains_originals(scope.key,&source)));
+    true
+}
+pub(super) fn native_scene_cleanup(key:u64)->bool{
+    selected_body()==key&&special_active()
+}
+
+// Only the game's tick calls name_flag. The cached
 // result is rechecked against the current primary name/ped in the dress/build
 // hooks, so a saved secondary outfit or a stale snapshot cannot authorize it.
 pub(super) fn refresh_native_scene(){
@@ -686,4 +746,16 @@ fn native_ready_authority_rejects_different_actor_preset_model_and_expiration(){
     assert!(!ready_matches(&ticket,SceneScope{session:3,..scope},[1;12],now));
     assert!(!ready_matches(&ticket,scope,[2;12],now));
     assert!(!ready_matches(&ticket,scope,[1;12],now+READY_FOR));
+}
+#[test]
+fn early_native_scene_requires_exact_complete_pair_set(){
+    let p:Pieces=(1..=27).map(|i|(i,1)).collect();
+    let mut reordered=p.clone();reordered.reverse();
+    assert!(same_native_request(&p,&reordered));
+    assert!(!same_native_request(&p,&p[..26].to_vec()));
+    let mut variant=p.clone();variant[2].1=2;
+    assert!(!same_native_request(&p,&variant));
+    let mut duplicate=p.clone();duplicate[1]=duplicate[0];
+    assert!(!same_native_request(&duplicate,&duplicate));
+    assert!(!same_native_request(&vec![],&vec![]));
 }

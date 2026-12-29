@@ -268,7 +268,7 @@ fn preset_matches(q:&PresetRequest,key:u64,index:usize,epoch:u64,now:Instant)->b
 }
 fn preset_pending()->bool{PRESET.try_lock().is_ok_and(|q|q.is_some())}
 pub(super) fn preset_tick(){
-    if !cfg!(feature="bodymix"){return}
+    if !cfg!(feature="bodymix")||scene_wardrobe::special_active(){return}
     let Ok(mut pending)=PRESET.try_lock()else{return};
     let Some(mut q)=pending.take()else{return};
     let now=Instant::now();
@@ -458,7 +458,7 @@ struct Tracker{
 static TRACK:Mutex<Option<Tracker>>=Mutex::new(None);
 fn log(s:&str){crate::log(&format!("BodyMix Lite 2.7.8.7 LMB wardrobe: {s}"));}
 pub(super) fn tick(){
-    if !ENABLED.load(Relaxed)||preset_pending(){return}
+    if !ENABLED.load(Relaxed)||preset_pending()||scene_wardrobe::special_active(){return}
     let key=wardrobe_model();let Some(ped)=safe_player(key)else{return};
     let native=settings::native_wardrobe();let now=Instant::now();let look=settings::look(0);let epoch=WARDROBE_BUILD.load(Relaxed)as u64;let events=style_events(key==VICKI_KEY);
     let Ok(mut guard)=TRACK.try_lock()else{return};let t=guard.get_or_insert_with(Tracker::default);

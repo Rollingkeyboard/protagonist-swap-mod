@@ -8,17 +8,22 @@ extern "C" int bodymix_clean_candidates(uint64_t,uint32_t*,uint32_t);
 extern "C" int bodymix_clean_confirm(uint64_t,const uint32_t*,uint32_t);
 extern "C" int bodymix_clean_ready(uint64_t,uint32_t*,uint32_t);
 extern "C" uint64_t bodymix_clean_epoch();
+extern "C" int bodymix_clean_scene_due(uint64_t);
 namespace clean_body {
 constexpr uint64_t Mandy=0x95460bfdb3907738ULL,Vicki=0x63073d1ee4a0783aULL;
 constexpr unsigned Limit=32;
-inline bool eligible(Ped p,uint64_t key){return (key==Mandy||key==Vicki)&&integratedRequest(10)==key&&integratedRequest(11)==key&&integratedRequest(18)&&!state.temp.valid()&&safe(p)&&model(p)==key;}
+inline bool eligible(Ped p,uint64_t key){return (key==Mandy||key==Vicki)&&integratedRequest(10)==key&&(integratedRequest(11)==key||bodymix_clean_scene_due(key))&&integratedRequest(18)&&!state.temp.valid()&&safe(p)&&model(p)==key;}
 inline void tick(Ped p,uint64_t key){
- static Ped last{};static uint64_t prior{},epoch{},next{};static bool attempted=false,diagnosed=false;
+ static Ped last{};static uint64_t prior{},epoch{},next{};static bool attempted=false,diagnosed=false,sceneWasActive=false;
  const auto now=GetTickCount64();if(now<next)return;next=now+1000;
  if(!eligible(p,key))return;
  const auto generation=bodymix_clean_epoch();
- if(p!=last||key!=prior||generation!=epoch){last=p;prior=key;epoch=generation;attempted=false;diagnosed=false;next=now+2000;return;}
- if(attempted&&key==Mandy)return;
+ if(p!=last||key!=prior||generation!=epoch){last=p;prior=key;epoch=generation;attempted=false;diagnosed=false;sceneWasActive=false;next=now+2000;return;}
+ // A verified native scene may re-dress the same Mandy ped. Recheck only
+ // the independently approved original tattoo IDs, not her outfit.
+ const bool sceneActive=key==Mandy&&bodymix_clean_scene_due(key)!=0;
+ if(attempted&&key==Mandy&&!sceneActive&&!sceneWasActive)return;
+ if(key==Mandy&&attempted)next=now+3000;
  // Vicki's built-in keys may return on a native dress without a new ped.
  // Poll only worn IDs at low frequency; never replay an appearance snapshot.
  if(key==Vicki&&attempted)next=now+3000;
@@ -46,8 +51,9 @@ inline void tick(Ped p,uint64_t key){
  if(key==Vicki)diagnosed=true;
  if(!bodymix_clean_confirm(key,approved,count))return;
  const int ready=bodymix_clean_ready(key,ids,Limit);if(ready<0||ready>int(Limit))return;
- // Mandy still waits for native BASE. Vicki's exact live proof authorizes
- // removal independently; the Rust native BASE watch runs separately.
+ // Mandy waits for native BASE in normal play. A verified native scene
+ // can recheck confirmed original IDs without changing the registry. Vicki's
+ // exact live proof authorizes removal independently.
  if(!ready){attempted=true;return;}
  const int total=pedWornKeys(p,worn,512);if(total<16||total>512)return;
  const bool alreadyClean=attempted;
@@ -65,9 +71,10 @@ inline void tick(Ped p,uint64_t key){
  if(!eligible(p,key)||bodymix_clean_epoch()!=generation)return;
  const int after=pedWornKeys(p,worn,512);if(after<16||after>512)return;
  unsigned remaining=0;for(int i=0;i<ready;i++)for(int j=0;j<after;j++)if(worn[j].item==ids[i]){++remaining;break;}
- if(key==Mandy||!alreadyClean||foundOriginal||remaining){
+ if(!alreadyClean||foundOriginal||remaining){
   char line[192];std::snprintf(line,sizeof line,"BodyMix 2.7.8.7 Clean Body: visual readback model=%016llx remaining_originals=%u",(unsigned long long)key,remaining);integratedLog(line);
  }
  if(key==Vicki){attempted=remaining==0;next=GetTickCount64()+(remaining?5000:3000);}
+ if(key==Mandy){sceneWasActive=sceneActive;if(sceneActive&&remaining)attempted=false;}
 }
 }

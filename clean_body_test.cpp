@@ -7,7 +7,7 @@ struct Ped{int n;bool valid()const{return n!=0;}bool operator!=(const Ped& p)con
 struct VhWornKey{uint32_t item,category;uint8_t key[12];uint32_t hasKey;};
 struct {Ped temp;} state{};
 constexpr uint64_t M=0x95460bfdb3907738ULL,V=0x63073d1ee4a0783aULL;
-uint64_t key=M,timeMs=0,epoch=1;bool native=true,roam=true,stable=true,catalog=true,baseReady=false;
+uint64_t key=M,timeMs=0,epoch=1;bool native=true,roam=true,stable=true,catalog=true,baseReady=false,sceneActive=false;
 uint64_t integratedRequest(unsigned op){if(op==10)return key;if(op==11)return roam?key:0;if(op==18)return native;return 0;}
 uint64_t model(Ped){return key;}bool safe(Ped){return stable;}void integratedLog(const char*s){puts(s);}
 #define GetTickCount64 fakeNow
@@ -21,8 +21,9 @@ auto slot_pedWornKeys=pedWornKeys;auto slot_itemInfoHas=itemInfoHas;auto slot_pe
 extern "C" int bodymix_clean_observe(uint64_t k,const uint32_t* pairs,uint32_t n){assert(k==V&&n>=16&&pairs[0]!=0);return 1;}
 extern "C" int bodymix_clean_candidates(uint64_t k,uint32_t*out,uint32_t cap){assert(k==key&&cap>=3);out[0]=k==M?0xa28df068:0x56c8472f;out[1]=k==M?0xbdee046e:0x9349b1d7;out[2]=55;return 3;}
 extern "C" int bodymix_clean_confirm(uint64_t k,const uint32_t*ids,uint32_t n){assert(k==key);confirmed.assign(ids,ids+n);return 1;}
-extern "C" int bodymix_clean_ready(uint64_t k,uint32_t*out,uint32_t cap){assert(k==key&&cap>=confirmed.size());if(k==M&&!baseReady)return -1;std::copy(confirmed.begin(),confirmed.end(),out);return confirmed.size();}
+extern "C" int bodymix_clean_ready(uint64_t k,uint32_t*out,uint32_t cap){assert(k==key&&cap>=confirmed.size());if(k==M&&!baseReady&&!sceneActive)return -1;std::copy(confirmed.begin(),confirmed.end(),out);return confirmed.size();}
 extern "C" uint64_t bodymix_clean_epoch(){return epoch;}
+extern "C" int bodymix_clean_scene_due(uint64_t k){return k==key&&sceneActive;}
 #include "clean_body.hpp"
 void tick(unsigned n=8){while(n--){timeMs+=1000;clean_body::tick({1},key);}}
 void setup(uint32_t a,uint32_t b){worn={a,b,55,56};for(unsigned i=0;i<22;i++)worn.push_back(100+i);}
@@ -35,4 +36,12 @@ int main(){setup(0xa28df068,0xbdee046e);catalog=false;tick();assert(removals==0&
  ++epoch;setup(0x56c8472f,0x9349b1d7);tick(12);assert(removals==7&&has(55)&&has(56)&&!has(0x56c8472f)&&!has(0x9349b1d7));
  // Back to Mandy: BASE-first behavior not bypassed.
  key=M;++epoch;setup(0xa28df068,0xbdee046e);tick(12);assert(removals==7);baseReady=true;tick(12);assert(removals==9&&has(55)&&has(56));
- puts("Clean Body SDK gate, native removal, redress and reload regressions passed");}
+ // Same Mandy ped: an ordinary out-of-roam change stays guarded, but a
+ // verified native scene can use the existing exact-item native removal.
+ worn.push_back(0xa28df068);roam=false;baseReady=false;tick(10);
+ assert(removals==9&&has(0xa28df068));
+ sceneActive=true;tick(10);assert(removals==10&&!has(0xa28df068)&&has(55)&&has(56));
+ worn.push_back(0xbdee046e);tick(10);assert(removals==11&&!has(0xbdee046e)&&has(55)&&has(56));
+ sceneActive=false;worn.push_back(0xa28df068);tick(10);
+ assert(removals==11&&has(0xa28df068));
+ puts("Clean Body SDK gate, native removal, redress, reload and verified scene regressions passed");}

@@ -105,7 +105,7 @@ fn preset_tattoo_selection_preserves_purchased_variants_not_originals(){
 }
 fn clean_allowed(key:u64)->bool{
     let lead=&LEADS[0];let ped=local_player();
-    active(lead)&&live_target()==key&&ped>=0x10000&&matches!(key,MANDY_KEY|VICKI_KEY)
+    active(lead)&&(live_target()==key||scene_wardrobe::native_scene_cleanup(key))&&ped>=0x10000&&matches!(key,MANDY_KEY|VICKI_KEY)
         && mem::u64(ped as usize+0x20)==Some(lead.other_record.load(Relaxed)as u64)
 }
 // Only the two independently identified Vicki items are eligible. Unknown
@@ -152,6 +152,10 @@ fn clean_scope(key:u64,ped:u64)->CleanScope{CleanScope{session:TATTOO_SESSION.lo
 #[no_mangle]
 extern "C" fn bodymix_clean_epoch()->u64{TATTOO_SESSION.load(Relaxed) as u64}
 #[no_mangle]
+extern "C" fn bodymix_clean_scene_due(key:u64)->i32{
+    i32::from(clean_allowed(key)&&scene_wardrobe::native_scene_cleanup(key))
+}
+#[no_mangle]
 extern "C" fn bodymix_clean_ready(key:u64,out:*mut u32,cap:u32)->i32{
     if !clean_allowed(key)||out.is_null()||cap as usize>CLEAN_LIMIT{return -1}
     let Some(ids)=cleaned_ids(key)else{return -1};
@@ -159,8 +163,10 @@ extern "C" fn bodymix_clean_ready(key:u64,out:*mut u32,cap:u32)->i32{
     let scope=clean_scope(key,local_player());
     // For Vicki, live category/model/catalogue evidence suffices for the
     // exact ped removal. BASE is an independent native persistence operation.
-    // Mandy retains its previously verified BASE-first gate.
-    if ids.len()>cap as usize||(key==MANDY_KEY&&!CLEAN_BASE.try_lock().is_ok_and(|b|*b==Some(scope))){return -1}
+    // Mandy retains its BASE-first gate except during a proven native scene,
+    // when only the approved exact worn IDs may be removed via the SDK.
+    if ids.len()>cap as usize||(key==MANDY_KEY&&!CLEAN_BASE.try_lock().is_ok_and(|b|*b==Some(scope))
+        &&!scene_wardrobe::native_scene_cleanup(key)){return -1}
     unsafe{std::ptr::copy_nonoverlapping(ids.as_ptr(),out,ids.len())}; ids.len() as i32
 }
 // A BASE is allowed to be a partial native wardrobe (rather than a complete
@@ -372,6 +378,37 @@ fn valid_parts(key:u64,core:&Pieces,p:&[(u32,u32)],slot:impl Fn(u32)->Option<u32
 }
 pub(super) fn valid(key:u64,p:&[(u32,u32)])->bool{
     scene_wardrobe::catalogue_ready()&&valid_parts(key,&exact_core(key),p,scene_wardrobe::slot_of)
+}
+// Observed Vicki scene request (2026-12-28) omitted the single invariant
+// pair 222a479c:9dbbfb97, in addition to the two independently approved
+// original tattoos. Its component role is not established. This exception is
+// for an exact current *native scripted state* only, never normal wardrobe,
+// preview, generic native composition or arbitrary body mutation.
+fn scene_identity_parts(key:u64,core:&Pieces,p:&Pieces,slot:impl Fn(u32)->Option<u32>)->bool{
+    if valid_parts(key,core,p,&slot){return true}
+    const GAP:(u32,u32)=(0x222a479c,0x9dbbfb97);
+    if key!=VICKI_KEY||!sane(p)||!core.contains(&GAP)||p.iter().any(|x|x.0==GAP.0){return false}
+    // Validate as though the one observed omission were present, but never
+    // insert it into the actual request or change the original descriptor.
+    let mut proof=p.clone();proof.push(GAP);
+    valid_parts(key,core,&proof,&slot)
+}
+pub(super) fn scene_identity(key:u64,p:&Pieces)->bool{
+    scene_wardrobe::catalogue_ready()&&scene_identity_parts(key,&exact_core(key),p,scene_wardrobe::slot_of)
+}
+#[test]
+fn native_scene_observed_vicki_gap_is_scoped(){
+    let mut core:Pieces=(1..=24).map(|i|(i,1)).collect();
+    let gap=(0x222a479c,0x9dbbfb97);core.push(gap);
+    let source=core[..24].to_vec();
+    let slot=|_|None;
+    assert!(!valid_parts(VICKI_KEY,&core,&source,slot));
+    assert!(scene_identity_parts(VICKI_KEY,&core,&source,slot));
+    assert!(!scene_identity_parts(MANDY_KEY,&core,&source,slot));
+    let mut missing=source.clone();missing.remove(0);
+    assert!(!scene_identity_parts(VICKI_KEY,&core,&missing,slot));
+    let mut wrong=source.clone();wrong.push((gap.0,1));
+    assert!(!scene_identity_parts(VICKI_KEY,&core,&wrong,slot));
 }
 // Reuse the original requested item/variant keys. Unknown slots never cross models.
 fn adapt(base:&Pieces,source:&Pieces,core:&Pieces,slot:impl Fn(u32)->Option<u32>,full:bool)->Option<(Pieces,Pieces)>{
