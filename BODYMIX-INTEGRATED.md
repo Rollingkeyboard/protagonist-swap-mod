@@ -6,7 +6,9 @@ Darner runtime logs from 2026-12-28 show that the game's DRESS request preceded 
 - Keep the native descriptor unchanged when this proof succeeds. The Vicki-specific observed omission is allowed only in this path after verifying the remaining body identity; it is not treated as a known cosmetic or added back. All ordinary preview and wardrobe guards remain in force.
 - Preserve the already-approved original tattoo ID checks and native worn-item removal, with a limited scene-scoped Mandy recheck. Do not write to current outfit slots, purchase inventory or save files.
 - Pause explicit preset replay and personal backup/restore during the verified scene. No forced scene outfit or custom activity script. The game continues to manage the outfit on exit.
-- Inspect `BodyMix 2.7.8.10 Native Scene: early exact native DRESS passed` and existing Clean Body readbacks. The real game timing and appearance must still be tested on both runners.
+- Inspect `BodyMix 2.7.8.10 Native Scene` diagnostics and existing Clean Body readbacks. Native actor-bound scene-ready authorization remains an alternative to the exact current-slot path.
+
+**Runtime validation (Darner, 2026-12-28):** Mandy's bathing scene appearance was confirmed visually by the tester. The log recorded `native scene outfit selected`, `personal restore suspended`, and `compatible native scene request passed ... native DRESS` at 21:21:07; the actor-bound path succeeded after an exact current-slot mismatch (30/31 pairs). Both original Mandy tattoos were absent in the startup visual readback, and neither appeared in the inspected scene outfit requests. Post-scene visual tattoo readback, returning personal outfit and Vicki/LMB behavior remain unverified.
 
 ## Previous release
 
