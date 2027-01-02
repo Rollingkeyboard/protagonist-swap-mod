@@ -21,6 +21,10 @@ mod datapatch;
 mod exports;
 mod grid;
 mod hook;
+#[cfg(feature="bodymix")]
+mod identity;
+#[cfg(feature="bodymix")]
+mod identity_data;
 mod iat;
 mod mem;
 mod pics;
@@ -335,6 +339,8 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
                     CHOSEN_GAME.store(game, Relaxed);
                     // Only now may the voice's gate open (the swap is really in).
                     settings::set_swap_active();
+                    #[cfg(feature="bodymix")]
+                    identity::install(game);
                     break;
                 }
                 // Some hooks are already live in this copy: moving on to another one would leave

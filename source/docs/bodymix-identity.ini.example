@@ -1,0 +1,6 @@
+; Experimental identity overlay, beside protagonist-swap.dll.
+; Copy as bodymix-identity.ini. Missing settings default off.
+; Restart game after changes. Enable one at a time for initial testing.
+names = off
+phone = off
+map = off

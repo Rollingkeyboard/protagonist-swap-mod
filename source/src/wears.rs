@@ -2471,6 +2471,14 @@ unsafe extern "C" fn tick(_regs: *mut Regs) {
     vicki_presets_tick();
     scene_wardrobe::tick();
     native_wardrobe::tick();
+    #[cfg(feature="bodymix")]
+    crate::identity::tick(std::array::from_fn(|i| {
+        let l=&LEADS[i];
+        let key=settings::character(i).key;
+        if !settings::restore() && key!=0 && l.known() &&
+           l.status.load(Relaxed)==READY && !l.busy.load(Relaxed) &&
+           l.other.load(Relaxed)==key {key}else{0}
+    }));
     IN_TICK.store(false, Relaxed);
 }
 
