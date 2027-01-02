@@ -178,8 +178,61 @@ void dialogueTick(Ped p,uint64_t id){
  integratedLog(detail);
  if(end)until=0;
 }
+// Observe game script calls without changing their results, arguments, targets,
+// or task state. NativeWatch excludes the plugin's own native calls.
+namespace focus {
+constexpr uint64_t TargetQuery=0x6637598F5199C222ULL,DisablePreset=0xBDA0EE0E3985B6EFULL;
+static std::atomic<int> player{-1};
+static std::atomic<unsigned> targetQueries{},targetHits{},presetDisables{};
+static unsigned watchMask=0;
+void observe(uint64_t id,const uint64_t* args,int n,const uint64_t* result){
+ if(!args||n<2||int(uint32_t(args[0]))!=player.load(std::memory_order_relaxed))return;
+ if(id==TargetQuery){++targetQueries;if(result&&uint32_t(result[0]))++targetHits;}
+ if(id==DisablePreset)++presetDisables;
+}
+void init(){
+ auto watch=reinterpret_cast<decltype(&nativeWatch)>(GetProcAddress(GetModuleHandleW(L"ViceHook.dll"),"nativeWatch"));
+ if(watch&&nativeExists(TargetQuery)&&watch(TargetQuery,observe))watchMask|=1;
+ if(watch&&nativeExists(DisablePreset)&&watch(DisablePreset,observe))watchMask|=2;
+ char line[160];std::snprintf(line,sizeof line,"Story Interaction: guard v1; script focus watch mask=%u; no forced task resets",watchMask);integratedLog(line);
+}
+void tick(Ped p,uint64_t id,unsigned activity){
+ static Ped prior{};static unsigned lastActivity=99;static int lastFlags=-1;static Time next=0,report=0;
+ if(!supported(id)){prior={};lastActivity=99;player.store(-1,std::memory_order_relaxed);return;}
+ const auto now=GetTickCount64();
+ const bool changed=prior!=p||activity!=lastActivity;
+ if(changed){prior=p;lastFlags=-1;next=0;}
+ lastActivity=activity;
+ if(activity==3&&!changed){player.store(-1,std::memory_order_relaxed);return;}
+ if(now<next)return;next=now+50;
+ const int index=PLAYER::GET_PLAYER_INDEX();
+ player.store(index,std::memory_order_relaxed);
+ static const bool hasFree=nativeExists(0xF8F71B7DE5AE4019ULL);
+ static const bool hasScenario=nativeExists(0x7D37D33C55ECA06BULL);
+ static const bool hasItem=nativeExists(0x0742F4121381B7F0ULL);
+ static const bool hasStill=nativeExists(0x1070FE7F53D6DAC1ULL);
+ static const bool hasPlaying=nativeExists(0x93551A734004CA67ULL);
+ static const auto padRead=reinterpret_cast<decltype(&getPadState)>(GetProcAddress(GetModuleHandleW(L"ViceHook.dll"),"getPadState"));
+ VhPad pad{};const bool hasPad=padRead&&padRead(&pad);
+ const int free=hasFree?int(!!PLAYER::_IS_PLAYER_FREE_FOCUSING(index)):-1;
+ const int scenario=hasScenario?int(!!TASK::IS_PED_ACTIVE_IN_SCENARIO(p,FALSE)):-1;
+ const int item=hasItem?int(!!TASK::IS_PED_RUNNING_TASK_ITEM_INTERACTION(p,FALSE)):-1;
+ const int still=hasStill?int(!!TASK::IS_PED_STILL(p)):-1;
+ const int playing=hasPlaying?int(!!PLAYER::IS_PLAYER_PLAYING(index)):-1;
+ const int lt=hasPad?int(pad.leftTrigger>30):-1,rt=hasPad?int(pad.rightTrigger>30):-1;
+ // Record changes rather than every frame; a periodic sample proves the fiber
+ // is alive even when the mission keeps its visible prompt but won't advance.
+ const int flags=(free+1)|((scenario+1)<<2)|((item+1)<<4)|((still+1)<<6)|((playing+1)<<8)|((lt+1)<<10)|((rt+1)<<12);
+ if(changed||flags!=lastFlags||now>=report){
+  char line[320];std::snprintf(line,sizeof line,"Story Interaction: model=%016llx activity=%u hatOverride=%s freeFocus=%d scenario=%d itemTask=%d still=%d playing=%d padLT=%d padRT=%d scriptTargetQueries=%u hits=%u presetDisables=%u watchMask=%u",
+   (unsigned long long)id,activity,activity==3?"allowed":"suspended",free,scenario,item,still,playing,lt,rt,
+   targetQueries.load(),targetHits.load(),presetDisables.load(),watchMask);
+  integratedLog(line);integratedRequest(22);lastFlags=flags;report=now+2000;
+ }
+}
+}
 void loop(){
- speech::init();
+ speech::init();focus::init();
  hatRef=nativeExists(0x625203BDE08EB185ULL);
  hatSwitch=nativeExists(0x109F8E3B535BA223ULL);
  const bool loot=nativeExists(0x1BAF6545A8D34CFDULL);
@@ -189,12 +242,16 @@ void loop(){
  Worn prev{};bool ready=false;int state=-1;
  for(;;){
   WAIT(0);
+  // Sample on the game thread before any mod feature potentially changes
+  // the player. Unknown/active/settling all suspend optional interaction writes.
+  const auto activity=unsigned(integratedRequest(21));
   storyTick();
   auto p=PLAYER::PLAYER_PED_ID();
   if(!exists(p)||!GetModuleHandleW(L"protagonist-swap.dll")){
    last={};continue;
   }
   auto id=model(p);
+  focus::tick(p,id,activity);
   dialogueTick(p,id);
   tattoo_probe::tick(p,id);
   clean_body::tick(p,id);
@@ -209,6 +266,9 @@ void loop(){
   if(ENTITY::IS_ENTITY_DEAD(p)||PED::IS_PED_IN_ANY_VEHICLE(p,0,0,0)){
    recent.clear();drops.clear();ready=false;continue;
   }
+  // Do NOT reassert a pickup permission while a story script owns interaction.
+  // Do not write FALSE either: let the mission determine its own permissions.
+  if(activity!=3){recent.clear();drops.clear();ready=false;continue;}
   if(allow(id,true,true,hatSwitch))PLAYER::_SET_PLAYER_CAN_PICKUP_HAT(PLAYER::GET_PLAYER_INDEX(),TRUE);
   if(!wornKeysReady)continue;
   auto now=GetTickCount64();if(now<next)continue;next=now+160;

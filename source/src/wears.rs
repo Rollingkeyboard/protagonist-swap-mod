@@ -3885,7 +3885,8 @@ fn selected_body() -> u64 {
 
 // Only trust the two existing mission/activity flags on the verified game image.
 // Unknown layouts fail closed, including for automatic personal look recovery.
-fn scripted_activity() -> Option<bool> {
+pub(crate) fn scripted_activity() -> Option<bool> {
+    if BASE.load(Relaxed)==0{return None}
     let mut active=false;
     for (instruction,flag) in [(0x03eb0740usize,0x098f84a8usize),(0x03e95de0,0x09e40e38)] {
         let disp=mem::u32(at(instruction+2))?;
@@ -3893,6 +3894,27 @@ fn scripted_activity() -> Option<bool> {
         active|=mem::u8(at(flag))?!=0;
     }
     Some(active)
+}
+/// Read the existing, validated lead/borrowed model records. No writes, task changes,
+/// identity changes or speculative offsets. Called only for a focus sample.
+pub(crate) fn story_interaction_diagnostic() {
+    let lead=&LEADS[0];
+    let (own,other)=(lead.record.load(Relaxed),lead.other_record.load(Relaxed));
+    let current=if BASE.load(Relaxed)!=0{local_player()}else{0};
+    let record=if current>=0x10000{mem::u64(current as usize+0x20).unwrap_or(0)as usize}else{0};
+    let (blocked,active,mandy,vicki,restored)=crate::motion::story_diagnostic();
+    if own<0x10000||other<0x10000||record!=other{
+        say(format_args!("Story Interaction: record current={record:#x} lead={own:#x} donor={other:#x} not confirmed; locomotion block={blocked} worker={active} applied={mandy}/{vicki} restored={restored}"));
+        return
+    }
+    let identity=mem::u32(record+RECORD_IDENTITY);
+    let brawl=mem::u32(record+RECORD_BRAWL);
+    let matches=|off:usize|mem::u32(own+off).zip(mem::u32(record+off)).map(|(a,b)|a==b);
+    let fields=crate::motion::COMBAT_EXTRA.map(matches);
+    let matched=fields.iter().filter(|f|**f==Some(true)).count();
+    let readable=fields.iter().filter(|f|f.is_some()).count();
+    say(format_args!("Story Interaction: donor record={record:#x} identity={identity:?} lead_identity={:?} brawl={brawl:?} lead_brawl={:?} interaction_match={matched}/{readable}/5 locomotion block={blocked} worker={active} applied={mandy}/{vicki} restored={restored}",
+        mem::u32(own+RECORD_IDENTITY),mem::u32(own+RECORD_BRAWL)));
 }
 // Keep the locomotion overlay away from missions and unknown script states.
 pub(crate) fn motion_target()->u64{

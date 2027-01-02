@@ -144,6 +144,8 @@ pub extern "system" fn request_event(op: u32) -> u64 {
         18 => return crate::settings::native_wardrobe() as u64,
         19 => return auto_event(true),
         20 => return auto_event(false),
+        21 => return crate::motion::story_gate(),
+        22 => {crate::wears::story_interaction_diagnostic();return 0;}
         _ => {}
     }
     if op == 0 {

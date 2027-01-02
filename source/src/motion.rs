@@ -5,7 +5,7 @@
 //! Keep the original Lucia action/interaction/weapon slots; only verified locomotion slots are copied.
 
 use crate::{hook::{self, Patch, Regs},mem};
-use std::sync::{Mutex,atomic::{AtomicU32,AtomicU64,AtomicUsize,Ordering::{Acquire,Relaxed,Release}}};
+use std::sync::{Mutex,atomic::{AtomicBool,AtomicU32,AtomicU64,AtomicUsize,Ordering::{Acquire,Relaxed,Release}}};
 use std::time::{Duration,Instant};
 use windows_sys::Win32::System::Memory::{VirtualAlloc,MEM_COMMIT,MEM_RESERVE,PAGE_READWRITE};
 const SITE:usize=0x0087_b145;
@@ -215,6 +215,35 @@ static DONORS:[AtomicU64;2]=[const{AtomicU64::new(0)};2];
 static COPY:[AtomicU64;2]=[const{AtomicU64::new(0)};2];
 // 0 disabled; 1 Mandy; 2 Vicki.
 static ACTIVE:AtomicU32=AtomicU32::new(0);
+// The game-thread activity guard overrides the slower worker immediately.
+// With no ViceHook callback, the original worker-only fallback is unchanged.
+static STORY_BLOCK:AtomicBool=AtomicBool::new(false);
+const FREE_STABLE:Duration=Duration::from_secs(2);
+#[derive(Default)]
+struct StoryGate { free_since:Option<Instant> }
+impl StoryGate {
+    // 0 unknown, 1 settling after activity, 2 scripted, 3 stable free roam.
+    fn sample(&mut self,activity:Option<bool>,now:Instant)->u64 {
+        match activity {
+            None=>{self.free_since=None;0},
+            Some(true)=>{self.free_since=None;2},
+            Some(false)=>{
+                let start=*self.free_since.get_or_insert(now);
+                if now.saturating_duration_since(start)>=FREE_STABLE {3}else{1}
+            }
+        }
+    }
+}
+static STORY_GATE:Mutex<StoryGate>=Mutex::new(StoryGate{free_since:None});
+pub(crate) fn story_gate()->u64 {
+    let status=STORY_GATE.try_lock().map(|mut g|g.sample(crate::wears::scripted_activity(),Instant::now())).unwrap_or(0);
+    STORY_BLOCK.store(status!=3,Release);
+    status
+}
+pub(crate) fn story_diagnostic()->(bool,u32,u64,u64,u64) {
+    (STORY_BLOCK.load(Acquire),ACTIVE.load(Acquire),APPLIED[0].load(Relaxed),APPLIED[1].load(Relaxed),RESTORED.load(Relaxed))
+}
+fn effective_active(active:u32,blocked:bool)->u32 { if blocked {0}else{active} }
 static APPLIED:[AtomicU64;2]=[const{AtomicU64::new(0)};2];
 static RESTORED:AtomicU64=AtomicU64::new(0);
 struct Attempt{last:Option<Instant>,group:u32,said:String,reported:u64}
@@ -247,7 +276,7 @@ unsafe extern "C" fn walk_group(regs:*mut Regs){
     if !plausible(obj){return}
     let obj=obj as usize;
     let (name,current)=unsafe{(std::ptr::read_volatile((obj+OBJ_NAME)as *const u32),std::ptr::read_volatile((obj+OBJ_GROUP)as *const u64))};
-    let active=ACTIVE.load(Acquire);
+    let active=effective_active(ACTIVE.load(Acquire),STORY_BLOCK.load(Acquire));
     let mut desired=0;
     if (1..=2).contains(&active)&&name==LUCIA{
         let i=(active-1)as usize;
@@ -315,6 +344,27 @@ pub(crate) fn step(){
 #[cfg(test)]
 mod tests{
  use super::*;
+ #[test]fn story_guard_blocks_unknown_mission_and_brief_free_roam(){
+  let mut guard=StoryGate::default();let now=Instant::now();
+  let at=|ms|now+Duration::from_millis(ms);
+  assert_eq!(guard.sample(None,now),0);
+  assert_eq!(guard.sample(Some(false),at(1)),1);
+  assert_eq!(guard.sample(Some(false),at(2001)),3);
+  assert_eq!(guard.sample(Some(true),at(2050)),2);
+  assert_eq!(guard.sample(Some(false),at(2100)),1);
+  assert_eq!(guard.sample(Some(true),at(3000)),2);
+  assert_eq!(guard.sample(Some(false),at(3100)),1);
+  assert_eq!(guard.sample(None,at(5100)),0);
+  assert_eq!(guard.sample(Some(false),at(5200)),1);
+  assert_eq!(guard.sample(Some(false),at(7200)),3);
+ }
+ #[test]fn story_guard_overrides_worker_and_restores_only_private_group(){
+  assert_eq!(effective_active(1,true),0);
+  assert_eq!(effective_active(2,true),0);
+  assert_eq!(effective_active(1,false),1);
+  assert_eq!(decision(LUCIA,100,[100,200],u64::from(effective_active(1,true))),Some(0));
+  assert_eq!(decision(LUCIA,77,[100,200],0),None);
+ }
  #[test]fn combat_fields_are_opt_in_and_deduplicated(){
   assert_eq!(combat_fields(vec![0x170,0x110],false),vec![0x170,0x110]);
   let v=combat_fields(vec![0x170,0x110],true);assert_eq!(v.len(),6);assert!(COMBAT_EXTRA.iter().all(|off|v.contains(off)));
