@@ -22,6 +22,8 @@ use std::sync::Mutex;
 mod compat_look;
 #[path = "scene_wardrobe.rs"]
 mod scene_wardrobe;
+#[path = "wardrobe_slots.rs"]
+mod wardrobe_slots;
 #[path = "native_wardrobe.rs"]
 mod native_wardrobe;
 pub(crate) fn enable_compat_look()->bool{compat_look::enable()}
@@ -924,6 +926,9 @@ impl Lead {
                 if built_live_parts(self.other.load(Relaxed),&parts) || native_wardrobe::valid(self.other.load(Relaxed),&parts) {
                     if personal.is_some() && native_wardrobe::contains_originals(self.other.load(Relaxed),&parts){
                         if let Some(clean)=scene_wardrobe::clean_exact(self,appearance,&parts,personal,true){return Some(clean)}
+                    }
+                    if let Some(repaired)=scene_wardrobe::recover_native_footwear(self,appearance,&parts,personal,kind){
+                        return Some(repaired);
                     }
                     native_wardrobe::observe_direct(self,appearance,ped,caller,kind,&parts);
                     native_wardrobe::report_pass(self,appearance,ped,&parts);

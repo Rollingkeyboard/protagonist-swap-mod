@@ -49,13 +49,21 @@ fn covering(slot:u32)->bool {
         0x917311A8|0x49C12CE0|0xF5D208E9|0xA0E3AB7F|0xDAB87ACE|0xFC364CF7|
         0xE067789F|0xF6DA9DB6|0x98647411|0x596DBAB8|0xF6D4976D|0x1FA32872|0x12E116B2|0xDBF778A1)
 }
-pub(super) fn slot_of(id:u32)->Option<u32>{
+fn item_record(id:u32)->Option<usize>{
+    if !catalogue_ready()||id==0{return None}
     let f:unsafe extern "C" fn(u8,u32)->usize=unsafe{std::mem::transmute(at(0x65fb0))};
+    let p=unsafe{f(0,id)};
+    (p>=0x10000).then_some(p)
+}
+pub(super) fn parent_of(id:u32)->Option<u32>{mem::u32(item_record(id)?+4)}
+pub(super) fn garment_piece(id:u32,slot:impl Fn(u32)->Option<u32>)->bool{
+    wardrobe_slots::catalogue_shoe(id)||slot(id).is_some_and(garment)
+}
+pub(super) fn slot_of(id:u32)->Option<u32>{
     let mut item=id;
     for _ in 0..5{
         if item==0{return None}
-        let p=unsafe{f(0,item)};
-        if p<0x10000{return None}
+        let p=item_record(item)?;
         let slot=mem::u32(p+0x18)?;
         if slot!=0{return Some(slot)}
         let next=mem::u32(p+4)?;
@@ -73,11 +81,16 @@ pub(super) fn core_for(key:u64)->Pieces{
 // from the requested scene. Unknown source pieces are never guessed to be clothing.
 fn adapt(base:&Pieces,requested:&Pieces,core:&Pieces,slot:impl Fn(u32)->Option<u32>)->Option<(Pieces,Pieces)>{
     if !(16..=128).contains(&base.len())||requested.is_empty()||requested.len()>128||core.is_empty(){return None}
-    let clothes:Pieces=requested.iter().filter(|p|!LUCIA_BODY.contains(&p.0)&&slot(p.0).is_some_and(garment)).copied().collect();
+    let clothes:Pieces=requested.iter().filter(|p|!LUCIA_BODY.contains(&p.0)&&garment_piece(p.0,&slot)).copied().collect();
     if !clothes.iter().any(|p|slot(p.0).is_some_and(covering)){return None}
     let requested_mask=compat_look::clothing_mask(&clothes,&slot);
-    let mut merged:Pieces=base.iter().filter(|p|!LUCIA_BODY.contains(&p.0)
-        && (core.iter().any(|c|c.0==p.0)||!slot(p.0).is_some_and(garment) || (requested_mask!=3 && !clothes.iter().any(|c|slot(c.0)==slot(p.0)) && compat_look::clothing_mask(&vec![**p],&slot)&requested_mask==0))).copied().collect();
+    let mut merged:Pieces=base.iter().filter(|p|{
+        if LUCIA_BODY.contains(&p.0){return false}
+        if core.iter().any(|c|c.0==p.0)||!garment_piece(p.0,&slot){return true}
+        let conflict=clothes.iter().any(|c|wardrobe_slots::conflicts(p.0,c.0,&slot));
+        if wardrobe_slots::catalogue_shoe(p.0){return !conflict}
+        requested_mask!=3&&!conflict&&compat_look::clothing_mask(&vec![**p],&slot)&requested_mask==0
+    }).copied().collect();
     for &piece in &clothes{
         if merged.iter().any(|p|p.0==piece.0){
             if !merged.contains(&piece){return None}
@@ -99,17 +112,17 @@ fn active(lead:&Lead)->bool{
         &&matches!(lead.other.load(Relaxed),MANDY_KEY|VICKI_KEY)
 }
 #[derive(Clone,Copy,PartialEq,Eq)]
-struct Identity{session:usize,key:u64,preset:usize,raw:[u8;12],tattoo_mask:usize,masked_preset:bool,clean:bool,scene:u64}
+struct Identity{session:usize,key:u64,preset:usize,raw:[u8;12],tattoo_mask:usize,masked_preset:bool,clean:bool,scene:u64,repair:u64}
 fn identity(lead:&Lead,appearance:u64,player:Option<u64>,masked_preset:bool)->Option<Identity>{
     if !active(lead)||appearance<0x10000{return None}
     let mut raw=[0;12];
     if !mem::bytes(appearance as usize,&mut raw)||!matches!(raw[8]&15,3|4)
         ||raw[..4]==[0;4]||raw[4..8]==[0;4]{return None}
     let key=lead.other.load(Relaxed);
-    Some(Identity{session:SESSION.load(Relaxed),key,preset:settings::look(0),raw,tattoo_mask:native_wardrobe::tattoo_mask_for(key,player),masked_preset,clean:native_wardrobe::clean_enabled(key),scene:0})
+    Some(Identity{session:SESSION.load(Relaxed),key,preset:settings::look(0),raw,tattoo_mask:native_wardrobe::tattoo_mask_for(key,player),masked_preset,clean:native_wardrobe::clean_enabled(key),scene:0,repair:0})
 }
 fn tag(id:Identity)->u32{
-    u32::from_le_bytes(id.raw[4..8].try_into().unwrap())^0x5a5a0016^((id.tattoo_mask as u32)<<24)^(if id.masked_preset{0x00100000}else{0})^(if id.clean{0x00200000}else{0})^((id.scene as u32).wrapping_mul(0x9e3779b9))
+    u32::from_le_bytes(id.raw[4..8].try_into().unwrap())^0x5a5a0016^((id.tattoo_mask as u32)<<24)^(if id.masked_preset{0x00100000}else{0})^(if id.clean{0x00200000}else{0})^((id.scene as u32).wrapping_mul(0x9e3779b9))^(id.repair as u32).rotate_left(11)
 }
 fn hash_id(id:Identity)->u32{u32::from_le_bytes(id.raw[..4].try_into().unwrap())}
 type Request=(usize,u64,u32,Instant);
@@ -293,14 +306,14 @@ fn finish_special(message:&str){
 pub(super) fn special_active()->bool{
     let Some(scope)=scene_scope(&LEADS[0])else{return false};
     SPECIAL.try_lock().is_ok_and(|a|a.as_ref().is_some_and(|(s,name,until)|
-        s.session==scope.session&&s.key==scope.key&&s.ped==scope.ped
+        *s==scope
         &&Instant::now()<*until&&name.is_none_or(|n|current_name()==Some(n))))
 }
 
 // Exact clothes of a native request, excluding protected body components.
 // Unknown components never get classified as clothing.
 fn scene_clothes(p:&Pieces,core:&Pieces,slot:impl Fn(u32)->Option<u32>)->Pieces{
-    p.iter().filter(|v|!LUCIA_BODY.contains(&v.0)&&!core.iter().any(|c|c.0==v.0)&&slot(v.0).is_some_and(garment)).copied().collect()
+    p.iter().filter(|v|!LUCIA_BODY.contains(&v.0)&&!core.iter().any(|c|c.0==v.0)&&garment_piece(v.0,&slot)).copied().collect()
 }
 fn complete_lucia_scene(p:&Pieces)->bool{
     (16..=128).contains(&p.len())&&p.iter().all(|v|v.0!=0&&v.1!=0)&&p.iter().enumerate().all(|(i,v)|!p[..i].iter().any(|c|c.0==v.0))
@@ -309,17 +322,21 @@ fn complete_lucia_scene(p:&Pieces)->bool{
 fn named_matches(named:&Pieces,source:&Pieces,core:&Pieces,slot:impl Fn(u32)->Option<u32>)->bool{
     // A nonempty native state with an unknown component does not prove that
     // the scene deliberately requests an empty outfit.
-    named.iter().enumerate().all(|(i,p)|!named[..i].contains(p)&&(LUCIA_BODY.contains(&p.0)||slot(p.0).is_some()))
+    named.iter().enumerate().all(|(i,p)|!named[..i].contains(p)&&(LUCIA_BODY.contains(&p.0)||slot(p.0).is_some()||wardrobe_slots::catalogue_shoe(p.0)))
         &&same_clothes(&scene_clothes(named,core,&slot),&scene_clothes(source,core,&slot))
 }
 fn adapt_exact_scene(base:&Pieces,source:&Pieces,core:&Pieces,slot:impl Fn(u32)->Option<u32>)->Option<(Pieces,Pieces)>{
     if !complete_lucia_scene(source)||core.is_empty()||!(16..=128).contains(&base.len()){return None}
+    // A complete identity alone cannot prove that an unmapped extra piece
+    // is not a garment. Reject the exact path rather than silently dropping it.
+    if source.iter().any(|p|!LUCIA_BODY.contains(&p.0)&&!core.iter().any(|c|c.0==p.0)
+        &&slot(p.0).is_none()&&!wardrobe_slots::catalogue_shoe(p.0)){return None}
     let clothes=scene_clothes(source,core,&slot);
-    // This path is only for an authoritative scene that explicitly requests
-    // different coverage. Ordinary incomplete previews use the old guard.
-    if compat_look::clothing_mask(&clothes,&slot)==3{return None}
+    // Caller must authenticate the complete scene. Full and reduced scene
+    // costumes (including an explicitly barefoot request) are exact.
+    // Ordinary previews still use the conservative generic adapter.
     let mut out:Pieces=base.iter().filter(|p|!LUCIA_BODY.contains(&p.0)
-        &&(core.iter().any(|c|c.0==p.0)||!slot(p.0).is_some_and(garment))).copied().collect();
+        &&(core.iter().any(|c|c.0==p.0)||!garment_piece(p.0,&slot))).copied().collect();
     for &p in &clothes{
         if out.iter().any(|v|v.0==p.0){return None}
         out.push(p);
@@ -333,9 +350,11 @@ fn adapt_exact_scene(base:&Pieces,source:&Pieces,core:&Pieces,slot:impl Fn(u32)-
 // or carry the exact actor-bound ready descriptor.
 fn exact_authority(lead:&Lead,id:Identity,source:&Pieces)->Option<Identity>{
     let core=core_for(id.key);
-    if core.is_empty()||compat_look::clothing_mask(&scene_clothes(source,&core,slot_of),slot_of)==3{return None}
-    let serial=current_named(lead).filter(|n|named_matches(&n.pairs,source,&core,slot_of)).map(|n|n.serial)
-        .or_else(||ready_authority(lead,id).filter(|r|same_clothes(&r.pairs,source)).map(|r|r.serial))?;
+    if core.is_empty(){return None}
+    let full=compat_look::clothing_mask(&scene_clothes(source,&core,slot_of),slot_of)==3;
+    let serial=current_named(lead).filter(|n|(!full||known_scripted(n.name))&&named_matches(&n.pairs,source,&core,slot_of)).map(|n|n.serial)
+        .or_else(||(!full||scripted_activity()==Some(true)).then(||ready_authority(lead,id)).flatten()
+            .filter(|r|same_clothes(&r.pairs,source)).map(|r|r.serial))?;
     Some(Identity{scene:serial,..id})
 }
 fn special_identity(lead:&Lead,id:Identity,source:&Pieces)->Option<Identity>{
@@ -466,7 +485,7 @@ fn cached(id:Identity)->Option<u64>{
 fn create(lead:&Lead,id:Identity,source:&Pieces,native:bool,player:Option<u64>)->Option<u64>{
     if !active(lead)||id.session!=SESSION.load(Relaxed)||id.key!=lead.other.load(Relaxed)||id.preset!=settings::look(0)||id.tattoo_mask!=native_wardrobe::tattoo_mask_for(id.key,player)||id.clean!=native_wardrobe::clean_enabled(id.key){return None}
     if id.scene!=0&&!scene_authorized(lead,id){return None}
-    let mut base=if id.masked_preset {Some(source.clone())} else if native {lead.wearing_pieces.try_lock().ok().map(|p|p.clone())} else {
+    let mut base=if id.masked_preset||id.repair!=0 {Some(source.clone())} else if native {lead.wearing_pieces.try_lock().ok().map(|p|p.clone())} else {
         LIVE.try_lock().ok().and_then(|l|l.as_ref().filter(|(s,k,p,_)|*s==id.session&&*k==id.key&&*p==id.preset).map(|x|x.3.clone()))
         .or_else(||lead.wearing_pieces.try_lock().ok().map(|p|p.clone()))}?;
     let core=core_for(id.key);
@@ -478,27 +497,31 @@ fn create(lead:&Lead,id:Identity,source:&Pieces,native:bool,player:Option<u64>)-
         // No write to BASE, current slot or save is made here.
         let native_base=crate::registry::read_slot(crate::registry::LUCIA_ID,crate::profile::BASE_NAME)?;
         base=native_wardrobe::preset_with_tattoos(id.key,&base,&native_base)?;
-    }else if !id.masked_preset||!id.clean{native_wardrobe::reconcile_tattoos(&mut base,id.key,id.tattoo_mask);}
+    }else if id.repair==0&&(!id.masked_preset||!id.clean){native_wardrobe::reconcile_tattoos(&mut base,id.key,id.tattoo_mask);}
     native_wardrobe::strip_originals(&mut base,id.key);
-    let (mut parts,mut clothes)=if id.scene!=0 {adapt_exact_scene(&base,source,&core,slot_of)?} else if id.masked_preset {
+    let (mut parts,mut clothes)=if id.scene!=0 {adapt_exact_scene(&base,source,&core,slot_of)?} else if id.repair!=0 {
+        if !native_wardrobe::valid(id.key,&base){return None}
+        let clothes=base.iter().filter(|p|wardrobe_slots::shoe(p.0)).copied().collect();
+        (base,clothes)
+    } else if id.masked_preset {
         // Exact preset fallback, not a wardrobe selection or a game save operation.
         if !native_wardrobe::valid(id.key,&base){return None}
         let clothes=base.iter().filter(|p|slot_of(p.0).is_some_and(garment)).copied().collect();
         (base,clothes)
     }else if native{native_wardrobe::adapt_full(&base,source,&core,slot_of)?}else{adapt(&base,source,&core,slot_of)?};
-    if id.scene==0&&(!id.masked_preset||!id.clean){native_wardrobe::reconcile_tattoos(&mut parts,id.key,id.tattoo_mask);}
+    if id.scene==0&&id.repair==0&&(!id.masked_preset||!id.clean){native_wardrobe::reconcile_tattoos(&mut parts,id.key,id.tattoo_mask);}
     native_wardrobe::strip_originals(&mut parts,id.key);
     clothes.retain(|p|parts.contains(p));
     // Only one composition at a time. A hard bound avoids exhausting the
     // engine's state pool. Reuse identical parts for the same identity.
     let Ok(mut cache)=CACHE.try_lock()else{return None};
     if let Some(m)=cache.iter().find(|m|m.id==id||m.aliases.contains(&id)){return Some(m.ptr as u64)}
-    if let Some(m)=cache.iter_mut().find(|m|m.native==native&&m.id.session==id.session&&m.id.key==id.key&&m.id.preset==id.preset&&m.id.tattoo_mask==id.tattoo_mask&&m.id.masked_preset==id.masked_preset&&m.id.clean==id.clean&&(m.id.scene==0)==(id.scene==0)&&same_clothes(&m.parts,&parts)){
+    if let Some(m)=cache.iter_mut().find(|m|m.native==native&&m.id.session==id.session&&m.id.key==id.key&&m.id.preset==id.preset&&m.id.tattoo_mask==id.tattoo_mask&&m.id.masked_preset==id.masked_preset&&m.id.clean==id.clean&&m.id.repair==id.repair&&(m.id.scene==0)==(id.scene==0)&&same_clothes(&m.parts,&parts)){
         if m.aliases.len()<64{m.aliases.push(id);return Some(m.ptr as u64)}
         if id.scene==0{return Some(m.ptr as u64)}
         return None
     }
-    if cache.iter().filter(|m|if id.scene!=0{m.id.scene!=0}else{m.id.scene==0&&m.native==native&&m.id.masked_preset==id.masked_preset}).count()>=(if id.scene!=0{8}else if id.masked_preset{6}else if native{8}else{MAX_CACHE}){log(format_args!("prepared-state cap reached; using existing safe fallback"));return None}
+    if cache.iter().filter(|m|if id.repair!=0{m.id.repair!=0}else if id.scene!=0{m.id.scene!=0}else{m.id.scene==0&&m.id.repair==0&&m.native==native&&m.id.masked_preset==id.masked_preset}).count()>=(if id.repair!=0{6}else if id.scene!=0{8}else if id.masked_preset{6}else if native{8}else{MAX_CACHE}){log(format_args!("prepared-state cap reached; using existing safe fallback"));return None}
     let valid=|p:&Pieces|built_live_parts(id.key,p)||(native_wardrobe::active(lead)&&native_wardrobe::valid(id.key,p));
     if !valid(&parts){return None}
     let c=composer();
@@ -514,7 +537,7 @@ fn create(lead:&Lead,id:Identity,source:&Pieces,native:bool,player:Option<u64>)-
             let entry=(c.entry_of)(state) as usize;
             if entry>=0x10000{
                 let actual=state_items(entry);
-                if valid(&actual)&&(!(id.masked_preset||id.scene!=0)||same_clothes(&parts,&actual))&&(!native_wardrobe::active(lead)||native_wardrobe::same_original_tattoos(id.key,&parts,&actual))&&clothes.iter().all(|p|actual.contains(p)) && compat_look::clothing_mask(&parts,slot_of)&!compat_look::clothing_mask(&actual,slot_of)==0 {
+                if valid(&actual)&&(!(id.masked_preset||id.scene!=0||id.repair!=0)||same_clothes(&parts,&actual))&&(!native_wardrobe::active(lead)||native_wardrobe::same_original_tattoos(id.key,&parts,&actual))&&clothes.iter().all(|p|actual.contains(p)) && compat_look::clothing_mask(&parts,slot_of)&!compat_look::clothing_mask(&actual,slot_of)==0 {
                     if mem::u32(entry+4)==Some(0){let _=mem::write_u32(entry+4,tag(id)|1);}
                     (c.recompute)(entry as u64);
                     (c.make)(out.0.as_mut_ptr(),entry as u64,1,place.0.as_ptr(),blocks[0].as_ptr(),blocks[1].as_ptr());
@@ -610,6 +633,55 @@ pub(super) fn replacement(lead:&Lead,appearance:u64,allow_compose:bool,player:Op
 }
 // Only used for the explicit Lucia build or local-player dress. Most normal
 // game-composed outfits pass unchanged and never consume one of these slots.
+// Recover footwear from the current personal outfit only, never from a
+// previous outfit or a default. Recheck registry contents and scope before
+// composing; do not write registry/save or mutate game-owned states.
+pub(super) fn recover_native_footwear(lead:&Lead,appearance:u64,source:&Pieces,player:Option<u64>,kind:u8)->Option<u64>{
+    let ped=player?;
+    if !cfg!(feature="bodymix")||kind!=3||ped!=local_player()||IN_TICK.load(Relaxed)
+        ||scripted_activity()!=Some(false)||special_active()||managed_descriptor(appearance)
+        ||!native_wardrobe::active(lead){return None}
+    let id=identity(lead,appearance,player,false)?;
+    if selected_body()!=id.key||!native_wardrobe::valid(id.key,source)
+        ||source.iter().any(|p|wardrobe_slots::shoe(p.0)){return None}
+    let name=current_name()?;
+    if name==crate::profile::BASE_NAME||PRESETS_DUE.load(Relaxed){return None}
+    let (names,slots)=crate::registry::slots(crate::registry::LUCIA_ID)?;
+    if names[0]!=name{return None}
+    let current=slots.iter().find(|s|s.name==name)?;
+    let known_personal=PRESETS.try_lock().is_ok_and(|p|p[0].as_ref().is_some_and(|notes|
+        notes.iter().any(|n|n.name==name&&n.flag==0)));
+    if !known_personal&&current.a!=crate::profile::SAVED_TAG{return None}
+    if known_scripted(name)||crate::registry::name_flag(name)!=0{return None}
+    let selected=current.pieces.as_ref()?;
+    let core=core_for(id.key);
+    let proposal=wardrobe_slots::recover(source,selected,&core,
+        |i|garment_piece(i,slot_of)||wardrobe_slots::shoe(i),wardrobe_slots::shoe,
+        |p|compat_look::clothing_mask(p,slot_of));
+    if proposal.is_none(){
+        static MISSES:AtomicUsize=AtomicUsize::new(0);
+        if MISSES.fetch_add(1,Relaxed)<24 {
+            let shoes:Vec<_>=selected.iter().filter(|p|wardrobe_slots::shoe(p.0)).map(|p|(p.0,slot_of(p.0))).collect();
+            log(format_args!("footwear recovery not proven slot={name:08x} request={:08x} registry shoes={shoes:08x?}; left native",hash_id(id)));
+        }
+        return None
+    }
+    let mut proposed=proposal?;
+    native_wardrobe::strip_originals(&mut proposed,id.key);
+    if !native_wardrobe::valid(id.key,&proposed)||current_name()!=Some(name)
+        ||!crate::registry::read_slot(crate::registry::LUCIA_ID,name).is_some_and(|p|same_clothes(&p,selected))
+        ||local_player()!=ped||selected_body()!=id.key||scripted_activity()!=Some(false){return None}
+    use std::hash::{Hash,Hasher};
+    let mut sorted=proposed.clone();sorted.sort_unstable();
+    let mut hash=std::collections::hash_map::DefaultHasher::new();
+    name.hash(&mut hash);sorted.hash(&mut hash);
+    let repair=Identity{repair:hash.finish().max(1),..id};
+    let ptr=cached(repair).or_else(||create(lead,repair,&proposed,true,player))?;
+    native_wardrobe::log(format_args!("verified personal footwear recovery slot={name:08x} request={:08x} shoes={:08x?}; no registry write",
+        hash_id(id),proposed.iter().filter(|p|wardrobe_slots::shoe(p.0)).map(|p|p.0).collect::<Vec<_>>()));
+    Some(ptr)
+}
+
 pub(super) fn native_replacement(lead:&Lead,appearance:u64,parts:&Pieces,player:Option<u64>)->Option<u64>{
     if !native_wardrobe::active(lead)||parts.len()<16{return None}
     let id=identity(lead,appearance,player,false)?;
@@ -686,8 +758,33 @@ fn scene_adapter_keeps_target_identity_and_replaces_garments(){
 }
 
 #[test]
+fn generic_scene_keeps_shoes_but_authoritative_scene_obeys_exact_footwear(){
+    let core:Pieces=(1..=20).map(|i|(i,1)).collect();
+    let mut base=core.clone();
+    let old_shoe=0x31b30392;
+    // This retail key is a shoe even when the live slot lookup is unavailable.
+    base.extend([(100,1),(101,1),(old_shoe,1)]);
+    let mut source:Pieces=LUCIA_BODY[..18].iter().map(|&i|(i,1)).collect();
+    source.extend([(102,2),(103,2)]);
+    let slot=|id|match id{100|102=>Some(0x3f50f104),101|103=>Some(0x917311A8),_=>None};
+    let (generic,_)=adapt(&base,&source,&core,slot).unwrap();
+    assert!(generic.contains(&(old_shoe,1)));
+    let (exact,clothes)=adapt_exact_scene(&base,&source,&core,slot).unwrap();
+    assert!(!exact.contains(&(old_shoe,1)));
+    assert_eq!(clothes,vec![(102,2),(103,2)]);
+    source.push((old_shoe,7));
+    let (exact,clothes)=adapt_exact_scene(&base,&source,&core,slot).unwrap();
+    assert!(exact.contains(&(old_shoe,7))&&!exact.contains(&(old_shoe,1)));
+    assert!(clothes.contains(&(old_shoe,7)));
+    let (generic,_)=adapt(&base,&source,&core,slot).unwrap();
+    assert!(generic.contains(&(old_shoe,7))&&!generic.contains(&(old_shoe,1)));
+    source.push((999,1));
+    assert!(adapt_exact_scene(&base,&source,&core,slot).is_none());
+}
+
+#[test]
 fn scene_cache_separates_native_tattoo_state(){
-    let a=Identity{session:1,key:MANDY_KEY,preset:3,raw:[1;12],tattoo_mask:0,masked_preset:false,clean:false,scene:0};
+    let a=Identity{session:1,key:MANDY_KEY,preset:3,raw:[1;12],tattoo_mask:0,masked_preset:false,clean:false,scene:0,repair:0};
     let b=Identity{tattoo_mask:1,..a};
     let c=Identity{tattoo_mask:3,..a};
     assert!(a!=b&&b!=c&&a!=c);
@@ -696,7 +793,7 @@ fn scene_cache_separates_native_tattoo_state(){
 
 #[test]
 fn scene_cache_does_not_confuse_exact_masked_presets_or_unknown_with_native_outfits(){
-    let a=Identity{session:1,key:MANDY_KEY,preset:3,raw:[1;12],tattoo_mask:1,masked_preset:false,clean:false,scene:0};
+    let a=Identity{session:1,key:MANDY_KEY,preset:3,raw:[1;12],tattoo_mask:1,masked_preset:false,clean:false,scene:0,repair:0};
     let clean=Identity{clean:true,..a};assert_ne!(tag(a),tag(clean));assert!(a!=clean);
         let b=Identity{masked_preset:true,..a};
     let c=Identity{tattoo_mask:0,..a};
@@ -725,11 +822,15 @@ fn native_scene_exact_request_retains_body_and_requested_native_clothes(){
     assert!(!named_matches(&vec![(102,1)],&source,&core,slot));
     assert!(!named_matches(&vec![(999,1)],&source,&core,slot));
     assert!(adapt_exact_scene(&base,&vec![(102,2)],&core,slot).is_none());
-    source.push((101,1));assert!(adapt_exact_scene(&base,&source,&core,slot).is_none());
+    source.push((101,1));
+    let (full,clothes)=adapt_exact_scene(&base,&source,&core,slot).unwrap();
+    assert_eq!(clothes,vec![(102,2),(101,1)]);
+    assert!(core.iter().all(|p|full.contains(p)));
+    assert!(!full.contains(&(100,1)));
 }
 #[test]
 fn scene_authority_serial_separates_cache_from_normal_and_other_native_requests(){
-    let a=Identity{session:1,key:VICKI_KEY,preset:3,raw:[1;12],tattoo_mask:0,masked_preset:false,clean:true,scene:0};
+    let a=Identity{session:1,key:VICKI_KEY,preset:3,raw:[1;12],tattoo_mask:0,masked_preset:false,clean:true,scene:0,repair:0};
     let b=Identity{scene:1,..a};let c=Identity{scene:2,..a};
     assert!(a!=b&&b!=c);assert_ne!(tag(a),tag(b));assert_ne!(tag(b),tag(c));
 }

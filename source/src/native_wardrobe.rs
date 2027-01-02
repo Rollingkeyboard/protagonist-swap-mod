@@ -413,16 +413,16 @@ fn native_scene_observed_vicki_gap_is_scoped(){
 // Reuse the original requested item/variant keys. Unknown slots never cross models.
 fn adapt(base:&Pieces,source:&Pieces,core:&Pieces,slot:impl Fn(u32)->Option<u32>,full:bool)->Option<(Pieces,Pieces)>{
     if !sane(base)||!sane(source)||core.len()<16{return None}
-    let selected:Pieces=source.iter().filter(|c|!LUCIA_BODY.contains(&c.0)&&slot(c.0).is_some_and(|s|style(s)||scene_wardrobe::garment(s)||tattoo_slot(s))).copied().collect();
+    let selected:Pieces=source.iter().filter(|c|!LUCIA_BODY.contains(&c.0)&&(wardrobe_slots::catalogue_shoe(c.0)||slot(c.0).is_some_and(|s|style(s)||scene_wardrobe::garment(s)||tattoo_slot(s)))).copied().collect();
     if full&&compat_look::clothing_mask(&selected,&slot)!=3{return None}
-    let mut out:Pieces=base.iter().filter(|c|!LUCIA_BODY.contains(&c.0)&&match slot(c.0){
+    let mut out:Pieces=base.iter().filter(|c|!LUCIA_BODY.contains(&c.0)&&if wardrobe_slots::catalogue_shoe(c.0){core.iter().any(|p|p.0==c.0)||!selected.iter().any(|p|wardrobe_slots::conflicts(c.0,p.0,&slot))}else{match slot(c.0){
         Some(s) if style(s)=>!selected.iter().any(|p|slot(p.0)==Some(s)),
         // Tattoos may be layered: another tattoo in the same slot is not proof
         // of deletion. Only replace the variant of the same selected component.
         Some(s) if tattoo_slot(s)=>!selected.iter().any(|p|p.0==c.0),
         Some(s) if scene_wardrobe::garment(s)=> core.iter().any(|p|p.0==c.0)||(!full&&!selected.iter().any(|p|slot(p.0)==Some(s))),
         _=>true,
-    }).copied().collect();
+    }}).copied().collect();
     for &c in &selected{if !out.contains(&c){out.push(c)}}
     if !sane(&out)||!selected.iter().all(|c|out.contains(c)){return None}
     Some((out,selected))
